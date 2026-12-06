@@ -255,3 +255,34 @@ def test_pick_best_uses_bbox_width_not_area():
     assert best_cand is not None
     _, _, a_best, _, _ = normalize_ellipse(best_cand.ellipse)
     assert a_best == pytest.approx(a_rim)
+
+
+def test_checkerboard_png_is_pixel_exact():
+    """屏幕棋盘格必须逐像素精确：只有 0/255，边界落在整数格上。
+
+    若生成时做了缩放，黑白边界会出现灰度斜坡，角点亚像素定位被带偏，
+    而标定报告的 RMS 依然可能很小——这类错误只能靠构造保证。
+    """
+    import importlib.util
+    from pathlib import Path
+
+    import numpy as np
+
+    # 脚本不在包里（scripts/ 与 basket_perception/ 平级），按文件路径加载
+    path = Path(__file__).resolve().parents[1] / "scripts" / "make_checkerboard.py"
+    spec = importlib.util.spec_from_file_location("make_checkerboard", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    build_png = mod.build_png
+
+    px = 40
+    img = build_png(9, 7, px)
+    assert img.shape == (7 * px, 9 * px)
+    assert set(np.unique(img).tolist()) == {0, 255}
+
+    # 第一行的翻转位置必须恰好在 px 的整数倍上
+    row = img[0]
+    edges = [i for i in range(1, row.size) if row[i] != row[i - 1]]
+    assert edges == [px * k for k in range(1, 9)]
+    # 四角必须是黑格，否则检测器难以定位边界
+    assert img[0, 0] == 0 and img[0, -1] == 0 and img[-1, 0] == 0 and img[-1, -1] == 0

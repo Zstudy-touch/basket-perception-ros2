@@ -102,7 +102,13 @@ python3 src/basket_perception/scripts/calibrate_from_images.py \
     --images ~/calib_photos --pattern 8x6 --square 25 --out ~/calib/chessboard.yaml
 ```
 
-### 路径 B：单点尺度（无打印机时）
+### 路径 B：屏幕棋盘格（无打印机时）
+
+仓库已附带 `docs/checkerboard_8x6_120px.png`（1080×840，每格 120 px）。
+显示时按 1:1、量出整幅宽度 ÷ 9 得到方格边长，再按路径 A 的命令跑标定。
+详细步骤与摩尔纹排查见 `docs/CALIB_MONITOR.md`。
+
+### 路径 C：单点尺度（只想快速跑通）
 
 站到第 2 阶段量过的某个距离上，拍一张清晰的篮圈：
 

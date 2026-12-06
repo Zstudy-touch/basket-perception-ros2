@@ -285,6 +285,7 @@ basket-perception-ros2/
 | `docs/RUNBOOK.md` | 从拿到视频到提交的完整操作流程，每步带验收标准 |
 | `docs/measurement.md` | 实物测量清单与实测记录 |
 | `docs/frames.md` | 坐标系定义与 `base_link` 的物理含义 |
+| `docs/CALIB_MONITOR.md` | 用显示器做内参标定的完整流程（含摩尔纹与缩放排查） |
 | `docs/results.md` | 阈值标定、对照实验、失败案例的真实数字 |
 | `docs/design.md` | 关键设计决策与其被否决的备选方案 |
 
