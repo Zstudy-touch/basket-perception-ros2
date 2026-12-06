@@ -202,7 +202,7 @@ def main() -> int:
                 )
 
     if recommended:
-        print("\n## 写入 config/params.yaml 的推荐值\n")
+        print("\n## 写入 config/params_phone.yaml 的推荐值\n")
         for key, best in recommended.items():
             print(f"{key}: {best['value']}")
 
