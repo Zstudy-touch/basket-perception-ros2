@@ -1,0 +1,226 @@
+# 篮筐三维感知系统（手机离线采集 + ROS 2 回放）
+
+把手机拍的篮筐画面，还原成 `base_link` 坐标系下的三维坐标，并对每次结果显式标注
+**可信（MEASURED）** 或 **不可信（INVALID）**，同时给出不可信的具体物理原因。
+
+这是"运动载体视角的篮筐三维定位"任务的实现。核心主张不是"检测得多准"，而是
+**系统知道自己什么时候不知道**——每条 `INVALID` 都对应一个可量化、可回放的判据。
+
+## 1. 一句话方案
+
+单目手机视频 → YOLOv8 检测框给出候选区域 → 框内椭圆拟合 → **长轴定距离、中心定方位** →
+`tf2` 变换到 `base_link` → 三态判定 → 发布 `BasketTarget`。
+
+不使用深度、不使用双目、不使用相机 SDK。唯一的尺度来源是**现场实测的篮圈外径 0.495 m**。
+
+## 2. 为什么是这套方案
+
+### 2.1 为什么用单目而不是 RGB-D
+
+| 方案 | 优势 | 否决理由 |
+|---|---|---|
+| RGB-D 直接读篮圈深度 | 无需已知尺寸 | 篮圈是细圆管，结构光在细结构边缘产生大量空洞与飞点；目标深度的有效率不足以支撑逐帧输出 |
+| 双目立体 | 有真实尺度 | 需要硬件同步与基线标定；本项目只有单目手机 |
+| **单目 + 已知外径** | 零额外硬件，尺度由实测保证 | 尺度依赖测量精度，且无法区分"远而大"与"近而小" |
+
+选择单目的直接原因：它把"硬件不确定性"换成了"几何不确定性"，而几何不确定性可以用
+可解释的判据拦截。硬件不确定性不行——深度读错了，系统不会知道自己错了。
+
+### 2.2 为什么用椭圆长轴而不是检测框宽度
+
+检测框是外接矩形，其宽度随透视和姿态剧烈变化；椭圆长轴在**只绕图像内一条轴倾斜**时
+几乎不受倾斜影响（`a = f·R/z`）。本项目实测视频中篮圈接近侧视，长短轴比 3.0~6.0，
+此时短轴只剩 18~35 px，被噪声主导，而长轴仍有 90~420 px。
+
+所以：框宽只能给出 ±20% 量级的距离，长轴能给出 1% 量级的距离。检测模型负责
+"在哪里"，椭圆拟合负责"有多准"，两者分工不重叠。
+
+### 2.3 为什么是离线采集 + 回放
+
+手机不是 ROS 设备，且实时推流会引入 100~300 ms 的不可控延迟与时间戳抖动——
+在 0.5 m/s 的手持移动下就是 5~15 cm 的系统性滞后，且**无法通过调参消除**。
+
+离线采集把这部分误差从"不可控"变成"零"：视频转 bag 时按固定帧率重新生成时间戳，
+每一帧的 `stamp` 严格对应曝光时刻。代价是系统不再实时，但任务书要求的验收方式
+本身就是"一键启动回放"，两者一致。
+
+### 2.4 为什么拟合外轮廓却必须用外径
+
+管径 22.5 mm，外径 0.495 m、内径 0.450 m，相差 10%。若拟合外轮廓却用内径做尺度，
+距离会系统性高估 10%，**而且任何残差判据都看不出来**——这是本项目最容易踩、也最难
+自查的一个坑。详见 `docs/measurement.md`。
+
+## 3. 系统架构
+
+```
+手机 mp4
+   │  scripts/video_to_bag.py        （离线一次）
+   ▼
+rosbag2: /image_raw/compressed + /camera_info
+   │  ros2 bag play --clock          （一键回放）
+   ▼
+detector_node
+   ├── onnx_detector.py   YOLOv8 448x448 -> 候选框
+   ├── pipeline.py        框内 Canny -> 椭圆拟合 -> 长轴解析解 -> PnP 精修
+   ├── geometry.py        纯几何（无 ROS 依赖，可单测）
+   ├── status.py          三态判定（纯函数，可单测）
+   └── tf2                camera_optical_frame -> base_link
+   ▼
+/perception/basket_target (BasketTarget)
+   ├── header.stamp        产生该估计的图像曝光时刻，不是发布时刻
+   ├── header.frame_id     base_link
+   ├── position            篮圈中心三维坐标（米）；无效时为 NaN
+   └── status              MEASURED / INVALID / PREDICTED
+```
+
+消息定义见 `src/basket_perception_msgs/msg/BasketTarget.msg`。
+
+## 4. 快速开始
+
+```bash
+# 0. 依赖（Ubuntu 24.04 + ROS 2 Jazzy）
+sudo apt install ros-jazzy-ros-base ros-jazzy-cv-bridge ros-jazzy-tf2-ros \
+                 ros-jazzy-vision-msgs python3-colcon-common-extensions
+pip install -i https://pypi.tuna.tsinghua.edu.cn/simple onnxruntime numpy opencv-python pyyaml
+
+# 1. 编译
+./scripts/build.sh
+
+# 2. 内参（二选一，详见第 5 节）
+python3 src/basket_perception/scripts/calibrate_scale.py \
+    --video ~/Videos/test_video.mp4 --frame 600 --distance 2.000 \
+    --model models/basket_yolov8_448.onnx --out ~/calib/phone_scale.yaml
+
+# 3. 视频转 bag（一次）
+python3 src/basket_perception/scripts/video_to_bag.py \
+    --video ~/Videos/test_video.mp4 \
+    --camera-info ~/calib/phone_scale.yaml --out ~/bags/n1
+
+# 4. 一键回放
+source install/setup.bash
+ros2 launch basket_perception replay.launch.py \
+    bag_path:=$HOME/bags/n1 \
+    model_path:=$PWD/models/basket_yolov8_448.onnx
+```
+
+`replay.launch.py` 会同时拉起 `ros2 bag play --clock`、检测节点、两级静态 TF 与 RViz。
+`use_sim_time` 已强制为 true——否则 TF 查询会抛 extrapolation，表现为"回放里全部 INVALID"。
+
+> **内参是唯一还没定死的量。** 仓库里没有硬编码任何焦距，`eval_offline.py` 与
+> `video_to_bag.py` 都必须显式给出 `--fx` 或 `--camera-info`。这是刻意的：
+> 编造一个"看起来合理"的焦距，会让所有距离都错且无从发现。
+
+## 5. 内参的两条路径
+
+| 路径 | 做法 | 耗时 | 精度 | 适用 |
+|---|---|---|---|---|
+| A. 棋盘格标定 | 打印 `docs/checkerboard_A4.svg`，拍 20 张 | 40 min | RMS < 0.5 px，含畸变 | **首选** |
+| B. 单点尺度标定 | 卷尺量一次距离，`calibrate_scale.py` 反解 fx | 3 min | 中心区可信，边角失真 | 无打印机时的退路 |
+
+两条路径的产物都是同一格式的 YAML，下游脚本不区分来源，但 YAML 里的
+`calibration_method` 字段会如实记录用的是哪一种，提交报告时须照抄。
+
+```bash
+# 路径 A
+python3 src/basket_perception/scripts/make_checkerboard.py --out docs/checkerboard_A4.svg
+python3 src/basket_perception/scripts/calibrate_from_images.py \
+    --images ~/calib_photos --pattern 8x6 --square 25 --out ~/calib/chessboard.yaml
+```
+
+## 6. 有效性判据
+
+判定是**短路**的：按"越根本越先查"的顺序，返回第一条未通过的判据。
+不用加权平均——平均会让一个致命缺陷被其他好指标稀释掉。
+
+| 判据 | 触发 INVALID 的条件 | 物理原因 |
+|---|---|---|
+| `tf_unavailable` | 查不到 `base_link ← camera` 的变换 | 位置无法在目标坐标系下表达 |
+| `no_candidate` | 无检测框，或框内无满足形状约束的椭圆 | 目标不在视野内或轮廓不闭合 |
+| `truncated_at_border` | 椭圆外接矩形距画面边界 ≤ 2 px | **目标部分出画，可见弧段不足一圈，拟合中心朝画面内侧偏移** |
+| `range_out_of_spec` | 距离不在 [0.8, 8.0] m | 超出单目尺度法的可用区间 |
+| `aspect_degenerate` | 长短轴比 > 12（倾角 > 85°） | 可见弧段接近直线，长轴长度本身开始失真 |
+| `area_out_of_band` | 椭圆面积占比不在 [0.0006, 0.45] | 太小则拟合被噪声主导；太大则即将贴脸出画 |
+| `residual_high` | 投影椭圆与观测椭圆参数残差 > 4 px | 椭圆拟合被其他边缘污染，几何不自洽 |
+| `temporal_jump` | 相邻有效帧等效速度 > 6 m/s | 物理上不可能，说明选错了候选或拟合跳变 |
+
+`truncated_at_border` 是本项目独有的一条，也是最容易被忽略的一条：
+目标出画时，长短轴比、面积占比、残差**都可能完全正常**，只有拟合中心已经偏了。
+没有这条判据，系统会在最该报错的时刻输出一个看起来很合理的错值。
+
+## 7. 实测结果
+
+全部数字由 `scripts/eval_offline.py` 在 1203 帧测试视频上重算得出，可复现：
+
+```bash
+python3 src/basket_perception/scripts/eval_offline.py \
+    --video ~/Videos/test_video.mp4 \
+    --model models/basket_yolov8_448.onnx --fx 950 --out results/repro.csv
+```
+
+| 指标 | 全图几何基线 | 模型引导（本方案） |
+|---|---|---|
+| 输出有效帧占比 | 47.7% | **60.4%** |
+| 相邻帧 \|Δz\| 中位 | 803.8 mm | **112.6 mm** |
+| 相邻帧 \|Δz\| 95 分位 | 3682.6 mm | **822.6 mm** |
+
+**同一份数据、同一套几何代码，唯一差别是候选区域来自检测框还是全图。**
+帧间抖动降低约 **7 倍**，说明误差的主要来源是"拟合到了错误的圆"，
+而不是椭圆拟合本身的精度。这条结论直接决定了系统结构。
+
+模型侧：1203 帧中 1160 帧给出检测（96.4%），最高置信度中位 0.800（P10 0.719 / P90 0.830）。
+
+完整阈值标定曲线、失败案例与调参取舍见 `docs/results.md`。
+
+> **关于绝对精度**：上表的距离均以 `fx = 950 px` 占位内参计算，只能用于**相对**比较。
+> 绝对精度必须在完成第 5 节的内参标定、并用卷尺在 2/3/4 m 三点取真值后才能给出。
+> 本仓库不放未经验证的精度数字。
+
+## 8. 目录结构
+
+```
+basket-perception-ros2/
+├── models/
+│   └── basket_yolov8_448.onnx      单类别（篮筐）检测模型
+├── src/
+│   ├── basket_perception_msgs/     BasketTarget.msg
+│   └── basket_perception/
+│       ├── basket_perception/
+│       │   ├── detector_node.py    ROS 节点：订阅/发布/TF/可视化
+│       │   ├── pipeline.py         检测->拟合->解算（无 ROS 依赖）
+│       │   ├── geometry.py         纯几何：椭圆、解析解、PnP
+│       │   ├── status.py           三态判定（纯函数）
+│       │   └── onnx_detector.py    YOLOv8 推理与解码
+│       ├── config/                 params_phone / params_uvc / params_rgbd
+│       ├── launch/                 replay / live
+│       ├── scripts/                标定、格式转换、评估、扫参、棋盘格
+│       └── test/                   单元测试
+├── scripts/                        仓库级一键脚本
+├── docs/                           RUNBOOK / measurement / results / design
+└── data/                           本地数据（gitignore）
+```
+
+## 9. 已知局限
+
+1. **尺度依赖单点实测。** 外径量错 1 mm，4 m 处距离错约 8 mm，且无法用算法补偿。
+2. **侧视时姿态不可观测。** 长短轴比 > 6 时椭圆接近直线，只能可靠给出中心位置，
+   给不出圆平面的法向。`PREDICTED` 未实现，正因为姿态不可靠时预测也没有意义。
+3. **卷帘快门未建模。** 手机是卷帘快门，快速横移时圆环会被拉成斜椭圆。
+   本系统把它交给 `residual_high` 与 `truncated_at_border` 拦截，而不是建模补偿。
+4. **单帧两义性只能靠先验消解。** 一个"略斜且略远"的圆与一个"更正且略近"的圆可以
+   投影成同一个椭圆，这是单目观测圆目标的固有性质。系统用长轴解析解做初值、
+   用上一帧解做帧间约束，但没有信息论层面的解法。
+5. **模型只在自制数据集上训练。** 换场地、换光照、换篮筐后需要重训或微调。
+
+## 10. 文档索引
+
+| 文档 | 内容 |
+|---|---|
+| `docs/RUNBOOK.md` | 从拿到视频到提交的完整操作流程，每步带验收标准 |
+| `docs/measurement.md` | 实物测量清单与实测记录模板 |
+| `docs/results.md` | 阈值标定、对照实验、失败案例的真实数字 |
+| `docs/design.md` | 关键设计决策与其被否决的备选方案 |
+
+## 11. 许可
+
+代码以 MIT 许可发布，见 `LICENSE`。`models/` 下的模型权重由本项目自行标注训练，
+同样以 MIT 发布；若引用请注明来源。
