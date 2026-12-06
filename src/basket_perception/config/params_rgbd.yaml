@@ -24,19 +24,32 @@ basket_detector:
     sync_slop_s: 0.02                              # IR 与深度同步容差，同源驱动可降到 0.005
 
     # ---------------- 实物尺寸 ----------------
-    # TODO-MEASURE: 用卷尺在三个方向测量篮筐内径取平均后填入。
-    # 0.45 是 FIBA 标准值，仅作占位。此项误差会 1:1 传导为距离误差。
-    basket_inner_diameter_m: 0.45
+    # 尺度基准用【外径】：拟合的是篮圈外轮廓，检测框也紧贴外缘。
+    # 实测外径 0.495 m、内径 0.450 m，管径 22.5 mm。
+    # 若误用内径，距离会系统性高估约 10%，且任何残差判据都看不出来。
+    basket_outer_diameter_m: 0.495
+    # 内径只用于交叉核对，不参与尺度解算
+    basket_inner_diameter_m: 0.450
 
     # 0 = 按图像编码自动判断（16UC1 视为毫米，32FC1 视为米）
     # 若实测发现量纲不对（例如距离恒为真实值的 1/1000），在此显式指定
     depth_scale: 0.0
 
     # ---------------- 检测 ----------------
-    max_candidates_for_pnp: 5      # 只对最大的若干个候选做 PnP，控制单帧耗时
+    max_candidates_for_pnp: 5      # 只对最大的若干个做解算，控制单帧耗时
     min_contour_points: 30         # 轮廓点数下限，滤掉噪点
     min_axis_px: 12.0              # 椭圆短半轴下限，太小则拟合不可信
-    prefilter_max_aspect: 5.0      # 进入 PnP 前的粗筛，比正式判据宽松
+    prefilter_max_aspect: 5.0      # 进入解算前的粗筛，比正式判据宽松
+
+    # ---------------- ONNX 检测模型（可选） ----------------
+    # 路径由 launch 参数 model_path 注入，不要写死绝对路径
+    use_onnx: false
+    onnx_model: ""
+    onnx_conf: 0.35
+    onnx_iou: 0.45
+    onnx_input_size: 0
+    onnx_format: "auto"
+    onnx_class_ids: ""
 
     # ---------------- 有效性判据 ----------------
     # 以下六项是"什么时候必须标 INVALID"的量化依据。
