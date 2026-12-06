@@ -1,0 +1,41 @@
+# ---- colcon ----
+build/
+install/
+log/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# ---- 数据（不入库：体积大、且可由脚本再生） ----
+data/
+bags/
+*.bag
+*.db3
+*.mcap
+*.mp4
+*.avi
+*.mov
+results/*.csv
+results/*.mp4
+!results/.gitkeep
+
+# ---- 内参产物（因人而异，不应共享） ----
+calib*.yaml
+!src/basket_perception/config/*.yaml
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+.cache/
+.DS_Store
+Thumbs.db
+*.swp
+
+# ---- 临时文件 ----
+.tmp/
+.tmp_*
