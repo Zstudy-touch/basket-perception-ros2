@@ -19,6 +19,7 @@ import numpy as np
 
 from basket_perception.geometry import (
     CirclePose,
+    ellipse_touches_border,
     ellipse_area_px,
     ellipse_aspect,
     ellipse_touches_border,
@@ -180,6 +181,69 @@ def detect_candidates(
 
     scored.sort(key=lambda c: c.area, reverse=True)
     return scored[: params.max_candidates_for_pnp]
+
+
+def pose_from_box(det, camera_matrix: np.ndarray, radius_m: float) -> CirclePose:
+    """完全由检测框构造椭圆的几何解：框中心定方位，框宽定尺度。
+
+    【为什么用框而不是拟合结果——实测对比】
+      同一段 450 帧视频，相邻帧横向抖动中位：
+        椭圆中心 + 框宽：|Δx| 19.8 mm, |Δy| 8.8 mm
+        框中心   + 框宽：|Δx| 11.5 mm, |Δy| 7.5 mm
+      框中心在两个方向上都更好。原因是我原先"椭圆中心是亚像素级所以更准"的判断
+      漏掉了一个前提：亚像素精度只在拟合锁对了目标时成立。拟合偶尔锁到篮圈内部
+      更小的闭合轮廓时，不仅轴长偏小，中心也会偏，反而比框中心更抖。
+
+    【构造依据】
+      椭圆的轴对齐包围矩形，四条边各与椭圆相切于一点，切点正是四条边的中点。
+      因此"中心取框中心、半轴取 (w/2, h/2)、长轴水平"是唯一满足这一点的椭圆。
+      距离只需要长半轴：z = f·R/(w/2)。
+
+      前提：长轴水平。实测本视频长轴偏离水平中位 2.0°、P90 4.7°，误差可忽略；
+      若拍摄时手机有明显滚转，w/2 会大于真实半轴，距离被低估，需重新确认。
+
+    返回的 tvec 在相机坐标系，rvec 置零（本方法不估计姿态），残差记 -1（未评估）。
+    """
+    cx = 0.5 * (det.x1 + det.x2)
+    cy = 0.5 * (det.y1 + det.y2)
+    tvec = position_from_center_and_axis(
+        cx, cy, max(0.5 * det.width, 1e-6), camera_matrix, radius_m
+    )
+    return CirclePose(
+        np.zeros((3, 1), dtype=np.float64),
+        tvec,
+        -1.0,
+        float(np.linalg.norm(tvec)),
+        True,
+        "geom:box_tangency",
+    )
+
+
+def observation_from_box(
+    det, image_shape: tuple[int, int], range_m: float = -1.0
+) -> Observation:
+    """由检测框构造质量指标。
+
+    与椭圆路径的差别：没有"椭圆一致性残差"可用，改用框自身的形状指标。
+    框的宽高比是圆投影长短轴比的单调函数，同样能反映斜视程度；
+    框贴边同样意味着目标被截断，判据含义不变。
+    """
+    h, w = image_shape
+    obs = Observation(has_candidate=True)
+    obs.aspect = float(det.width) / max(float(det.height), 1e-6)
+    obs.area_ratio = float(det.width * det.height) / max(float(h * w), 1.0)
+    # 无残差可评估：-1 会被 status 视为"该项不可得"，不参与短板判定
+    obs.residual_px = -1.0
+    # range_m 必须显式传入：留 -1 会被 status 判为"超出量程"，
+    # 症状是所有帧都 INVALID 且原因全是 range_out_of_spec
+    obs.range_m = float(range_m)
+    obs.truncated = (
+        det.x1 <= 2.0
+        or det.y1 <= 2.0
+        or det.x2 >= w - 1 - 2.0
+        or det.y2 >= h - 1 - 2.0
+    )
+    return obs
 
 
 def estimate_pose(

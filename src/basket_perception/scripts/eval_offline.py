@@ -41,6 +41,8 @@ from basket_perception.pipeline import (  # noqa: E402
     build_observation,
     detect_candidates,
     estimate_pose,
+    observation_from_box,
+    pose_from_box,
     pick_best,
 )
 from basket_perception.status import (  # noqa: E402
@@ -100,6 +102,12 @@ def main() -> int:
     ap.add_argument("--min-area-ratio", type=float, default=0.0006, help="椭圆面积占比下限")
     ap.add_argument("--max-area-ratio", type=float, default=0.45, help="椭圆面积占比上限")
     ap.add_argument("--bbox-tol", type=float, default=0.50, help="椭圆长轴与检测框宽的允许相对偏差")
+    ap.add_argument(
+        "--geom",
+        choices=["box", "fit"],
+        default="box",
+        help="几何来源：box=检测框构造椭圆（默认），fit=椭圆拟合",
+    )
     ap.add_argument("--window", type=int, default=5, help="时间中值窗口，1=关闭平滑")
     ap.add_argument("--max-hold", type=int, default=5, help="无观测时最多沿用几帧（PREDICTED）")
     ap.add_argument(
@@ -158,15 +166,53 @@ def main() -> int:
             continue
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        candidates = detect_candidates(gray, onnx, params)
-        poses = [
-            estimate_pose(c.ellipse, K, D, radius, None, params, scale_axis_px=c.bbox_width)
-            for c in candidates
-        ]
-        best_cand, best_pose = pick_best(candidates, poses)
-        best_ell = best_cand.ellipse if best_cand is not None else None
 
-        if best_pose is None:
+        dets = onnx.detect(frame) if onnx is not None else []
+        if args.geom == "box" and dets:
+            # 完全由检测框构造椭圆：中心=框中心，半轴=(w/2, h/2)，长轴水平
+            det = max(dets, key=lambda d: d.conf)
+            best_pose = pose_from_box(det, K, radius)
+            best_ell = (
+                ((0.5 * (det.x1 + det.x2), 0.5 * (det.y1 + det.y2)),
+                 (det.width, det.height), 0.0)
+            )
+            from basket_perception.status import Observation
+
+            obs = observation_from_box(det, gray.shape[:2], best_pose.range_m)
+            obs.tf_ok = True
+            verdict = evaluate(obs, th)
+            tv = best_pose.tvec.ravel()
+            row = dict(
+                frame=frame_idx,
+                t=frame_idx / fps,
+                status=status_name(verdict.status),
+                reason=verdict.reason,
+                confidence=verdict.confidence,
+                method=best_pose.reason,
+                u=0.5 * (det.x1 + det.x2),
+                v=0.5 * (det.y1 + det.y2),
+                x=float(tv[0]),
+                y=float(tv[1]),
+                z=float(tv[2]),
+                axis_major=float(det.width),
+                axis_minor=float(det.height),
+                aspect=obs.aspect,
+                area_ratio=obs.area_ratio,
+                residual=float(obs.residual_px),
+                truncated=int(obs.truncated),
+            )
+        else:
+            candidates = detect_candidates(gray, onnx, params)
+            poses = [
+                estimate_pose(c.ellipse, K, D, radius, None, params, scale_axis_px=c.bbox_width)
+                for c in candidates
+            ]
+            best_cand, best_pose = pick_best(candidates, poses)
+            best_ell = best_cand.ellipse if best_cand is not None else None
+
+        if args.geom == "box" and dets:
+            pass  # row 已在上面的框几何分支构造完毕
+        elif best_pose is None:
             from basket_perception.status import Observation
 
             # 离线评估不存在 TF 问题，必须显式置 True，
@@ -257,7 +303,8 @@ def main() -> int:
             cv2.putText(vis, label, (16, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 4)
             cv2.putText(vis, label, (16, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, color if best_ell is not None else (0, 0, 230), 2)
             if not math.isnan(row["aspect"]):
-                sub = f'aspect={row["aspect"]:.2f} res={row["residual"]:.2f}px'
+                res_txt = "n/a" if row["residual"] < 0 else f'{row["residual"]:.2f}px'
+                sub = f'aspect={row["aspect"]:.2f} res={res_txt}'
                 cv2.putText(vis, sub, (16, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 3)
                 cv2.putText(vis, sub, (16, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1)
             writer.write(vis)
