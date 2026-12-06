@@ -158,3 +158,63 @@ def test_negative_residual_does_not_fail_verdict():
         range_m=2.0,
     )
     assert evaluate(obs, th).status == STATUS_MEASURED
+
+
+# ---------------- 时间域平滑 ----------------
+
+from basket_perception.pipeline import TemporalSmoother  # noqa: E402
+
+
+def test_smoother_suppresses_single_outlier():
+    """单帧离群必须被中值压制，而不是把输出整体拉偏。
+
+    对应实测现象：椭圆偶尔拟合到网上沿，长轴短 30%，若直接输出会造成 8 cm 跳变。
+    """
+    sm = TemporalSmoother(window=3, max_hold=0)
+    for z in (2.00, 2.02, 2.01):
+        out, gap = sm.update(np.array([0.0, 0.0, z]))
+    assert gap == 0
+    assert out[2] == pytest.approx(2.01, abs=1e-9)
+
+    # 送入一个明显离群值，中值应保持不动
+    out, _ = sm.update(np.array([0.0, 0.0, 5.00]))
+    assert out[2] == pytest.approx(2.02, abs=0.05)
+
+
+def test_smoother_hold_is_bounded():
+    """保持必须有上限，超过后必须返回 None（由调用方判 INVALID）。
+
+    这是"不许无限预测"的硬约束：目标真的消失时，系统必须承认不知道。
+    """
+    sm = TemporalSmoother(window=3, max_hold=2)
+    sm.update(np.array([0.0, 0.0, 2.0]))
+
+    out, gap = sm.update(None)
+    assert out is not None and gap == 1
+    out, gap = sm.update(None)
+    assert out is not None and gap == 2
+    out, gap = sm.update(None)
+    assert out is None and gap == 3
+
+
+def test_smoother_clears_buffer_after_hold_expires():
+    """保持超时后必须清空缓冲，否则目标重现时会把陈旧值带进新窗口。
+
+    不清空的后果是"幽灵跳变"：目标重新出现的第一帧，输出仍是几秒前的位置。
+    """
+    sm = TemporalSmoother(window=3, max_hold=1)
+    sm.update(np.array([0.0, 0.0, 2.0]))
+    sm.update(None)
+    sm.update(None)  # 超过 max_hold，清空
+    out, _ = sm.update(np.array([0.0, 0.0, 4.0]))
+    assert out is not None
+    assert out[2] == pytest.approx(4.0)
+
+
+def test_smoother_disabled_window():
+    """window=1 等价于不平滑，用于对照实验。"""
+    sm = TemporalSmoother(window=1, max_hold=0)
+    a, _ = sm.update(np.array([0.0, 0.0, 2.0]))
+    b, _ = sm.update(np.array([0.0, 0.0, 3.0]))
+    assert a[2] == pytest.approx(2.0)
+    assert b[2] == pytest.approx(3.0)

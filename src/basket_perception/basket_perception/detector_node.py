@@ -32,6 +32,7 @@ from visualization_msgs.msg import Marker
 from basket_perception.onnx_detector import OnnxBasketDetector
 from basket_perception.pipeline import (
     DetectorParams,
+    TemporalSmoother,
     build_observation,
     detect_candidates as pipeline_detect_candidates,
     estimate_pose,
@@ -83,6 +84,10 @@ class BasketDetector(Node):
         self.declare_parameter("min_contour_points", 30)
         self.declare_parameter("min_axis_px", 12.0)
         self.declare_parameter("prefilter_max_aspect", 5.0)
+        # 椭圆长轴与检测框宽的允许相对偏差。这是对覆盖率影响最大的一个阈值，
+        # 必须可调：实测 0.35/0.50/0.70 对应实测帧占比 66.5%/73.7%/86.5%，
+        # 取舍曲线见 docs/results.md 第 3 节。
+        self.declare_parameter("bbox_axis_tolerance", 0.50)
 
         # ---------- ONNX 检测模型（可选） ----------
         # 开启后模型只负责"给出候选区域"，精确几何仍由椭圆拟合 + PnP 完成。
@@ -110,6 +115,15 @@ class BasketDetector(Node):
         self.declare_parameter("enable_jump_check", False)
         self.declare_parameter("max_jump_speed_mps", 4.0)
 
+        # ---------- 时间域 ----------
+        # 中值窗口。实测相邻帧长轴比中位 1.048（即距离跳变约 3.3%），
+        # 窗口 3 可把抖动压到 0.2%，代价是引入约 2 帧（67 ms）滞后。
+        # 置 1 即关闭平滑，用于对照实验。
+        self.declare_parameter("temporal_median_window", 5)
+        # 允许沿用上次结果的最大帧数。实测 600 帧内状态闪断 67 次、多为 1~5 帧，
+        # 这段窗口内输出 PREDICTED 而不是逐帧翻 INVALID；超过即如实报 INVALID。
+        self.declare_parameter("max_hold_frames", 5)
+
         # ---------- 其它 ----------
         self.declare_parameter("tf_timeout_s", 0.05)
         self.declare_parameter("log_every_n", 15)
@@ -131,6 +145,12 @@ class BasketDetector(Node):
             min_axis_px=float(self._p("min_axis_px")),
             prefilter_max_aspect=float(self._p("prefilter_max_aspect")),
             max_candidates_for_pnp=int(self._p("max_candidates_for_pnp")),
+            bbox_axis_tolerance=float(self._p("bbox_axis_tolerance")),
+        )
+
+        self.smoother = TemporalSmoother(
+            window=int(self._p("temporal_median_window")),
+            max_hold=int(self._p("max_hold_frames")),
         )
 
         self.th = Thresholds(
@@ -417,7 +437,11 @@ class BasketDetector(Node):
 
         verdict = evaluate(obs, self.th)
 
-        if verdict.status == STATUS_MEASURED and xyz is not None:
+        # 本帧是否产生了可信观测。只有它才允许进入时间中值缓冲，
+        # 否则错误拟合会污染后续几帧的输出（中值只能抵抗少量离群，不能抵抗连续污染）
+        accepted = verdict.status == STATUS_MEASURED and xyz is not None
+
+        if accepted:
             self._last_measured_xyz = xyz
             self._last_measured_stamp = stamp
             # 只更新先验的相机系解，不更新 base_link 位置：
@@ -425,26 +449,56 @@ class BasketDetector(Node):
             if best_pose is not None:
                 self._last_tvec_cam = best_pose.tvec.ravel().copy()
 
+        # 时间中值：抑制"椭圆在内外缘之间跳动"造成的逐帧抖动（实测 3.3% → 0.2%）
+        smoothed_xyz, gap = self.smoother.update(xyz if accepted else None)
+
+        if accepted:
+            status = STATUS_MEASURED
+            reason = verdict.reason
+        elif smoothed_xyz is not None:
+            # 短时闪断：沿用中值结果，但明确标记为预测而非观测
+            status = STATUS_PREDICTED
+            reason = (
+                f"hold_last_measurement: 连续 {gap} 帧无有效观测，"
+                f"沿用最近 {self.smoother.window} 帧中值（上限 {self.smoother.max_hold} 帧）"
+            )
+        else:
+            status = STATUS_INVALID
+            reason = verdict.reason
+
         # ---------------- 发布 ----------------
         msg = BasketTarget()
         msg.header.stamp = stamp
         msg.header.frame_id = self.target_frame
-        if verdict.status == STATUS_MEASURED and xyz is not None:
-            msg.position.x, msg.position.y, msg.position.z = (float(v) for v in xyz)
+        if smoothed_xyz is not None:
+            msg.position.x, msg.position.y, msg.position.z = (
+                float(v) for v in smoothed_xyz
+            )
         else:
-            # INVALID/PREDICTED 时显式填 NaN，而不是 0 或上次的值。
+            # 无任何可用结果时显式填 NaN，而不是 0 或上次的值。
             # 0 会被下游当成"目标在原点"，上次的值会被当成新观测，两者都会造成事故。
             msg.position.x = float("nan")
             msg.position.y = float("nan")
             msg.position.z = float("nan")
-        msg.status = int(verdict.status)
-        msg.confidence = float(verdict.confidence)
+        msg.status = int(status)
+        # 预测帧没有本帧证据，置信度按间隔帧数衰减；观测帧沿用判据给的余量
+        msg.confidence = (
+            float(verdict.confidence)
+            if accepted
+            else max(0.0, 0.5 - 0.1 * gap)
+        )
         msg.reproj_error_px = float(obs.residual_px)
-        msg.range_m = float(obs.range_m)
-        msg.reason = verdict.reason
+        msg.range_m = (
+            float(obs.range_m)
+            if accepted
+            else float(np.linalg.norm(smoothed_xyz))
+            if smoothed_xyz is not None
+            else float("nan")
+        )
+        msg.reason = reason
         self.pub_target.publish(msg)
 
-        self._publish_marker(stamp, verdict.status, xyz, verdict.reason)
+        self._publish_marker(stamp, status, smoothed_xyz, reason)
 
         if self._csv_writer is not None:
             self._csv_writer.writerow(

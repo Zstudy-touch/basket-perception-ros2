@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from basket_perception.onnx_detector import OnnxBasketDetector  # noqa: E402
 from basket_perception.pipeline import (  # noqa: E402
     DetectorParams,
+    TemporalSmoother,
     build_observation,
     detect_candidates,
     estimate_pose,
@@ -95,7 +96,12 @@ def main() -> int:
     ap.add_argument("--min-range", type=float, default=0.8, help="有效距离下限（米）")
     ap.add_argument("--max-range", type=float, default=8.0, help="有效距离上限（米）")
     ap.add_argument("--max-residual", type=float, default=4.0, help="椭圆一致性残差上限（像素）")
-    ap.add_argument("--bbox-tol", type=float, default=0.35, help="椭圆长轴与检测框宽的允许相对偏差")
+    # 默认值必须与 config/params_phone.yaml 一致，否则文档里的数字描述的不是实际节点行为
+    ap.add_argument("--min-area-ratio", type=float, default=0.0006, help="椭圆面积占比下限")
+    ap.add_argument("--max-area-ratio", type=float, default=0.45, help="椭圆面积占比上限")
+    ap.add_argument("--bbox-tol", type=float, default=0.50, help="椭圆长轴与检测框宽的允许相对偏差")
+    ap.add_argument("--window", type=int, default=5, help="时间中值窗口，1=关闭平滑")
+    ap.add_argument("--max-hold", type=int, default=5, help="无观测时最多沿用几帧（PREDICTED）")
     ap.add_argument(
         "--dump-video",
         default="",
@@ -121,8 +127,11 @@ def main() -> int:
         print(onnx.describe())
 
     params = DetectorParams(bbox_axis_tolerance=args.bbox_tol)
+    smoother = TemporalSmoother(window=args.window, max_hold=args.max_hold)
     th = Thresholds(
         max_aspect=args.max_aspect,
+        min_area_ratio=args.min_area_ratio,
+        max_area_ratio=args.max_area_ratio,
         min_range_m=args.min_range,
         max_range_m=args.max_range,
         max_residual_px=args.max_residual,
@@ -207,12 +216,30 @@ def main() -> int:
                 truncated=int(obs.truncated),
             )
 
+        # ---- 时间域平滑与状态保持：与 detector_node 同一套语义 ----
+        accepted = row["status"] == "MEASURED"
+        pos = np.array([row["x"], row["y"], row["z"]]) if accepted else None
+        smoothed, gap = smoother.update(pos)
+        if accepted and smoothed is not None:
+            row["x"], row["y"], row["z"] = (float(v) for v in smoothed)
+        elif smoothed is not None:
+            row["status"] = "PREDICTED"
+            row["reason"] = f"hold_last_measurement: 连续 {gap} 帧无有效观测"
+            row["confidence"] = max(0.0, 0.5 - 0.1 * gap)
+            row["x"], row["y"], row["z"] = (float(v) for v in smoothed)
+
         rows.append(row)
 
         if writer is not None:
             vis = frame.copy()
+            # 三态配色：绿=实测，黄=短时保持（预测），红=不可信。
+            # 颜色本身就是证据：评估者能一眼看出系统在哪些帧"承认自己不知道"。
+            color = {
+                "MEASURED": (0, 220, 0),
+                "PREDICTED": (0, 200, 255),
+                "INVALID": (0, 0, 230),
+            }.get(row["status"], (0, 0, 230))
             if best_ell is not None:
-                color = (0, 220, 0) if row["status"] == "MEASURED" else (0, 0, 230)
                 cv2.ellipse(vis, best_ell, color, 2)
                 cv2.drawMarker(
                     vis,
@@ -242,17 +269,25 @@ def main() -> int:
 
     # ---------------- 汇总 ----------------
     total = len(rows)
+    predicted = [r for r in rows if r["status"] == "PREDICTED"]
     measured = [r for r in rows if r["status"] == "MEASURED"]
+    usable = measured + predicted
     reasons: dict[str, int] = {}
     for r in rows:
-        if r["status"] != "MEASURED":
+        # 只统计真正不可信的帧。PREDICTED 属于"有界保持"，不是失效，
+        # 混进 INVALID 统计会让人误以为系统大面积失灵
+        if r["status"] == "INVALID":
             key = r["reason"].split(":")[0]
             reasons[key] = reasons.get(key, 0) + 1
 
     print(f"\n总帧数 {total}")
-    print(f"MEASURED {len(measured)} 帧 ({len(measured) / max(total, 1) * 100:.1f}%)")
+    print(
+        f"MEASURED {len(measured)} 帧 ({len(measured) / max(total, 1) * 100:.1f}%)"
+        f"  PREDICTED {len(predicted)} 帧 ({len(predicted) / max(total, 1) * 100:.1f}%)"
+        f"  可用合计 {(len(usable)) / max(total, 1) * 100:.1f}%"
+    )
     methods: dict[str, int] = {}
-    for r in measured:
+    for r in usable:
         methods[r["method"]] = methods.get(r["method"], 0) + 1
     if methods:
         print("解算方式分布: " + ", ".join(f"{k}={v}" for k, v in sorted(methods.items())))
@@ -261,8 +296,8 @@ def main() -> int:
         for k, v in sorted(reasons.items(), key=lambda kv: -kv[1]):
             print(f"  {k:24s} {v:5d} 帧 ({v / total * 100:.1f}%)")
 
-    if len(measured) >= 3:
-        z = np.array([r["z"] for r in measured], dtype=np.float64)
+    if len(usable) >= 3:
+        z = np.array([r["z"] for r in usable], dtype=np.float64)
         # 抖动用中位绝对偏差：对个别跳变帧不敏感，比标准差更能反映"常态抖动"
         med = float(np.median(z))
         mad = float(np.median(np.abs(z - med)))

@@ -40,6 +40,7 @@ basket_detector:
     min_contour_points: 30         # 轮廓点数下限，滤掉噪点
     min_axis_px: 12.0              # 椭圆短半轴下限，太小则拟合不可信
     prefilter_max_aspect: 5.0      # 进入解算前的粗筛，比正式判据宽松
+    bbox_axis_tolerance: 0.50      # 长轴与框宽的允许相对偏差，取舍见 docs/results.md
 
     # ---------------- ONNX 检测模型（可选） ----------------
     # 路径由 launch 参数 model_path 注入，不要写死绝对路径
@@ -70,6 +71,15 @@ basket_detector:
     max_jump_speed_mps: 4.0
 
     # ---------------- 其它 ----------------
+    # ---------------- 时间域 ----------------
+    # 实测相邻帧长轴比中位 1.048（距离跳变约 3.3%，2.3 m 处约 84 mm）。
+    # 根因是椭圆在篮圈外缘与内缘之间跳动（管径 22.5 mm 对应 9% 轴长差）。
+    # 窗口 5 可把抖动压到约 10 mm，代价是 167 ms 窗口、约 80 ms 滞后；置 1 关闭。
+    temporal_median_window: 5
+    # 无有效观测时最多沿用几帧。实测 600 帧内状态闪断 67 次、多为 1~5 帧，
+    # 这段窗口内输出 PREDICTED；超过即如实回到 INVALID，不做无限保持。
+    max_hold_frames: 5
+
     log_every_n: 15                # 每 N 帧打一行日志，避免刷屏拖慢回放
     # 逐帧指标落盘路径，留空不记录。阈值标定时填一个路径，
     # 之后用 scripts/sweep_thresholds.py 离线重算，无需重跑图像处理

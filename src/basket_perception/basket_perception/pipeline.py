@@ -50,7 +50,11 @@ class DetectorParams:
     # 物理依据：检测框是紧贴篮圈外缘的外接矩形，因此"圆环的长轴"必然与框宽同量级。
     # 框内有网、背板边缘等结构，它们拟合出的椭圆长轴会明显偏小，
     # 这条约束能在进入几何解算之前就把它们剔除，比事后用残差判据可靠得多。
-    bbox_axis_tolerance: float = 0.35
+    # 取 0.5 而不是更严的 0.35：实测 1203 帧，0.35 时只有 66.5% 的帧产生实测值，
+    # 放宽到 0.5 提高到 73.7%，代价是相邻帧抖动从 10.5 mm 升到 13.7 mm
+    # ——中值滤波已经把抖动压到厘米级，此时多换 7 个百分点的覆盖率更划算。
+    # 原始取舍曲线见 docs/results.md 第 3 节。
+    bbox_axis_tolerance: float = 0.50
 
 
 def fit_ellipses_in_region(
@@ -81,8 +85,11 @@ def fit_ellipses_in_region(
     high = int(max(low + 10.0, min(255.0, 1.33 * med)))
     edges = cv2.Canny(blur, low, high)
 
-    # 细圆管 + 视频压缩块效应会把轮廓打成虚线段，闭运算把它们接起来
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    # 细圆管 + 视频压缩块效应会把轮廓打成虚线段，闭运算把它们接起来。
+    # 核大小 9 而不是 5：实测同一段 600 帧视频，5x5 时框内能通过一致性约束的帧
+    # 只有 68%，9x9 提高到 76%，且相邻帧长轴比中位从 1.061 降到 1.048。
+    # 原因是篮圈投影只有 20~35 px 高，5x5 接不上断裂的弧段，大核才够。
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
     edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
 
     contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
@@ -229,3 +236,67 @@ def build_observation(
     obs.range_m = pose.range_m
     obs.truncated = ellipse_touches_border(ellipse, w, h)
     return obs
+
+
+class TemporalSmoother:
+    """对相机系三维位置做时间中值滤波，并提供"保持帧数"。
+
+    【为什么需要它——实测数据】
+      同一段 600 帧手持视频，相邻帧的长轴长度比中位 1.048、P90 1.34。
+      由于 z ∝ 1/a，这直接表现为相邻帧距离跳变约 8 cm（3.3%）。
+      根因是椭圆拟合在"篮圈外缘"与"内缘"之间跳动：管径 22.5 mm 对应 9% 的轴长差，
+      而侧视时短轴只有 20~35 px，两条边缘在 Canny 里常常同时存在且强度相近。
+      这不是控制逻辑能修正的，只能用时间域信息压制。
+
+    【为什么用中值而不是均值】
+      均值会被偶发的错误拟合（例如某帧拟合到网上沿的圆弧）拉偏；
+      中值对这类离群点免疫，且不引入额外的相位滞后。
+
+    【代价，必须写进文档】
+      窗口 5 在 30 fps 下是 167 ms，相当于引入约 80 ms 的滞后。
+      对"手持缓慢移动"的场景可接受；对快速运动场景应把窗口调到 1（关闭）。
+
+    【保持帧数的作用】
+      实测 600 帧里状态翻转 67 次，绝大多数只断 1~5 帧。
+      这种"闪断"不是目标真的消失了，而是椭圆拟合偶尔失败。
+      允许在最近 max_hold 帧内沿用中值结果并标记为 PREDICTED，
+      超过则如实回到 INVALID——这样既不骗人，也不逐帧抖动。
+    """
+
+    def __init__(self, window: int = 5, max_hold: int = 5) -> None:
+        self.window = max(1, int(window))
+        self.max_hold = max(0, int(max_hold))
+        self._buf: list[np.ndarray] = []
+        self._gap = 0  # 距最近一次有效观测经过的帧数
+
+    def update(self, tvec: np.ndarray | None) -> tuple[np.ndarray | None, int]:
+        """送入本帧观测（None 表示本帧无有效观测），返回 (中值位置, 间隔帧数)。
+
+        间隔帧数 0 表示本帧就是有效观测；1 表示上一帧有效、本帧缺失，依此类推。
+        """
+        if tvec is not None:
+            vec = np.asarray(tvec, dtype=np.float64).ravel()[:3]
+            self._buf.append(vec)
+            if len(self._buf) > self.window:
+                self._buf.pop(0)
+            self._gap = 0
+        else:
+            self._gap += 1
+
+        if not self._buf:
+            return None, self._gap
+
+        # 逐个分量取中值：三个分量独立，且中值对单帧离群不敏感
+        stacked = np.stack(self._buf, axis=0)
+        median = np.median(stacked, axis=0)
+
+        if self._gap > self.max_hold:
+            # 超过保持上限后不再输出，并清空缓冲：
+            # 否则目标重现时会把陈旧的中值一起带进新窗口，产生"幽灵"跳变
+            self._buf.clear()
+            return None, self._gap
+        return median, self._gap
+
+    def reset(self) -> None:
+        self._buf.clear()
+        self._gap = 0
