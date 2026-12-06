@@ -58,11 +58,11 @@ def load_camera(path: str | None, width: int, height: int, fx: float) -> tuple[n
     有物理依据的折中，但必须在校准记录里写明用了哪种。
     """
     if path:
-        import yaml
+        # 统一走 intrinsics 模块：两种标定工具写出的 YAML 格式不同，
+        # 在这里各写一份解析逻辑的话，迟早会出现"标定能用、评估报错"
+        from basket_perception.intrinsics import load_camera_yaml
 
-        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-        K = np.array(data["camera_matrix"], dtype=np.float64).reshape(3, 3)
-        D = np.array(data.get("dist_coeffs", [0, 0, 0, 0, 0]), dtype=np.float64).reshape(-1, 1)
+        K, D, _ = load_camera_yaml(path)
         return K, D
 
     if fx <= 0.0:

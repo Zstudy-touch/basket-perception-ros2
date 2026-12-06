@@ -45,6 +45,10 @@ except ImportError as exc:  # pragma: no cover
     )
     raise SystemExit(1)
 
+# 允许以脚本方式直接运行：把包目录加入 sys.path，才能 import basket_perception
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from basket_perception.intrinsics import parse_camera_dict  # noqa: E402
+
 
 def build_camera_info(model: dict, frame_id: str, stamp_s: float,
                       width: int, height: int, scale: float) -> CameraInfo:
@@ -60,8 +64,10 @@ def build_camera_info(model: dict, frame_id: str, stamp_s: float,
     msg.height = int(height)
     msg.width = int(width)
 
-    k = np.array(model["camera_matrix"]["data"], dtype=np.float64).reshape(3, 3)
-    d = np.array(model["distortion_coefficients"]["data"], dtype=np.float64).ravel()
+    # 统一走 intrinsics 模块解析：两种标定工具写出的格式不同，
+    # 此处若不兼容，症状是"标定成功但转 bag 报 KeyError"，很容易误判
+    k, d_vec, _ = parse_camera_dict(model)
+    d = d_vec.reshape(-1)
 
     if abs(scale - 1.0) > 1e-9:
         k[0, 0] *= scale
