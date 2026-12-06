@@ -159,8 +159,12 @@ def main() -> int:
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         candidates = detect_candidates(gray, onnx, params)
-        poses = [estimate_pose(e, K, D, radius, None, params) for e in candidates]
-        best_ell, best_pose = pick_best(candidates, poses)
+        poses = [
+            estimate_pose(c.ellipse, K, D, radius, None, params, scale_axis_px=c.bbox_width)
+            for c in candidates
+        ]
+        best_cand, best_pose = pick_best(candidates, poses)
+        best_ell = best_cand.ellipse if best_cand is not None else None
 
         if best_pose is None:
             from basket_perception.status import Observation
@@ -309,6 +313,26 @@ def main() -> int:
         dz = np.abs(np.diff(z))
         if dz.size:
             print(f"相邻帧 |Δz|: 中位 {np.median(dz) * 1000:.1f} mm, 95分位 {np.percentile(dz, 95) * 1000:.1f} mm")
+
+        # 只统计"连续两帧都是实测"的相邻对。
+        # 为什么要单独看：保持帧的位置不变，会把相邻差压成 0，
+        # 一个大量依赖保持的系统会因此显得"非常平滑"，指标失真。
+        only_meas: list[float] = []
+        prev_m = None
+        for r in rows:
+            if r["status"] != "MEASURED":
+                prev_m = None
+                continue
+            zz = float(r["z"])
+            if prev_m is not None and abs(zz - prev_m[0]) >= 0.0:
+                only_meas.append(abs(zz - prev_m[0]))
+            prev_m = (zz, r["frame"])
+        if only_meas:
+            om = np.array(only_meas)
+            print(
+                f"仅连续实测对: n={om.size} 中位 {np.median(om) * 1000:.1f} mm, "
+                f"95分位 {np.percentile(om, 95) * 1000:.1f} mm"
+            )
 
     if args.out:
         out = Path(args.out)

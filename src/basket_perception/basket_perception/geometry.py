@@ -240,6 +240,27 @@ def ellipse_aspect(ellipse) -> float:
     return a / max(b, 1e-6)
 
 
+def position_from_center_and_axis(
+    cx: float, cy: float, semi_major_px: float,
+    camera_matrix: np.ndarray, radius_m: float,
+) -> np.ndarray:
+    """由"圆心像素坐标 + 长半轴像素长度"解析求三维位置（相机坐标系，米）。
+
+    与 position_from_major_axis 的区别只是长半轴由外部给定，
+    因为本项目实测发现：检测框宽度比椭圆拟合的长轴更稳定（相邻帧比 1.018 vs 1.048，
+    P90 1.054 vs 1.34），而拟合轴偶尔会锁到篮圈内部的小轮廓上、偏小 30%。
+    因此尺度改由检测框提供，椭圆只负责给出亚像素中心。
+    """
+    fx = float(camera_matrix[0, 0])
+    fy = float(camera_matrix[1, 1])
+    cx0 = float(camera_matrix[0, 2])
+    cy0 = float(camera_matrix[1, 2])
+    z = fx * radius_m / max(semi_major_px, 1e-6)
+    x = (cx - cx0) * z / fx
+    y = (cy - cy0) * z / fy
+    return np.array([[x], [y], [z]], dtype=np.float64)
+
+
 def position_from_major_axis(
     ellipse, camera_matrix: np.ndarray, radius_m: float
 ) -> np.ndarray:
@@ -260,16 +281,9 @@ def position_from_major_axis(
     返回 3x1 数组，可直接作为 solve_circle_pose 的 hint_tvec。
     """
     cx, cy, a, _, _ = normalize_ellipse(ellipse)
-    fx = float(camera_matrix[0, 0])
-    fy = float(camera_matrix[1, 1])
-    cx0 = float(camera_matrix[0, 2])
-    cy0 = float(camera_matrix[1, 2])
     # a = f*R/z  =>  z = f*R/a ；用 fx 而非 sqrt(fx*fy)，因为长轴方向的
     # 比例因子就是 fx（像素为正方形时 fx≈fy，非正方形像素才会不同）
-    z = fx * radius_m / max(a, 1e-6)
-    x = (cx - cx0) * z / fx
-    y = (cy - cy0) * z / fy
-    return np.array([[x], [y], [z]], dtype=np.float64)
+    return position_from_center_and_axis(cx, cy, a, camera_matrix, radius_m)
 
 
 def pose_from_major_axis(

@@ -379,16 +379,18 @@ class BasketDetector(Node):
         # 上一帧的有效解作为帧间先验：单帧观测存在透视二义性，连续性是最强约束。
         poses = [
             estimate_pose(
-                ell,
+                cand.ellipse,
                 K,
                 D,
                 self.radius_m,
                 hint_tvec=self._last_tvec_cam,
                 params=self._dparams,
+                scale_axis_px=cand.bbox_width,
             )
-            for ell in candidates
+            for cand in candidates
         ]
-        best_ellipse, best_pose = pick_best(candidates, poses)
+        best_cand, best_pose = pick_best(candidates, poses)
+        best_ellipse = best_cand.ellipse if best_cand is not None else None
 
         # ---------------- 组装观测并判定 ----------------
         if best_pose is not None and best_ellipse is not None:

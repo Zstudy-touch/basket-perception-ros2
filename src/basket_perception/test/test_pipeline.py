@@ -19,7 +19,7 @@ from basket_perception.geometry import (
     normalize_ellipse,
     position_from_major_axis,
 )
-from basket_perception.pipeline import DetectorParams, estimate_pose, pick_best
+from basket_perception.pipeline import Candidate, DetectorParams, estimate_pose, pick_best
 from basket_perception.status import (
     STATUS_INVALID,
     STATUS_MEASURED,
@@ -68,7 +68,7 @@ def test_major_axis_range_stable_under_strong_obliquity():
 
 
 def test_pick_best_prefers_large_ellipse():
-    """检测框内同时存在"小斑块"与"真实篮圈"时，必须选面积大的那个。
+    """检测框内同时存在"小斑块"与"真实篮圈"时，必须选长轴接近框宽的那个。
 
     【这是实测踩出来的坑】小斑块在 11 m 处投影同样自洽，PnP 残差只有 0.05 px；
     真实篮圈残差 1.2 px。若按残差选优，系统会每帧都稳定地输出 11 m 的错误距离，
@@ -77,16 +77,22 @@ def test_pick_best_prefers_large_ellipse():
     big, _ = _render(np.zeros((3, 1)), np.array([[0.0], [0.0], [2.0]]))
     small, _ = _render(np.zeros((3, 1)), np.array([[1.0], [0.5], [11.0]]))
 
-    cands = [small, big]
-    poses = [estimate_pose(e, K, D, RADIUS, None, DetectorParams()) for e in cands]
+    # 检测框宽度取自真实篮圈的长轴（框是篮圈的外接矩形）
+    _, _, a_big_px, _, _ = normalize_ellipse(big)
+    box_w = 2.0 * a_big_px
+    cands = [
+        Candidate(small, 1.0, box_w),
+        Candidate(big, 2.0, box_w),
+    ]
+    poses = [estimate_pose(c.ellipse, K, D, RADIUS, None, DetectorParams()) for c in cands]
 
     # 先确认这个用例确实构成了"残差悖论"，否则测试本身没有意义
     assert poses[0].residual_px < poses[1].residual_px
 
-    best_ell, _ = pick_best(cands, poses)
-    _, _, a_best, _, _ = normalize_ellipse(best_ell)
-    _, _, a_big, _, _ = normalize_ellipse(big)
-    assert a_best == pytest.approx(a_big)
+    best_cand, _ = pick_best(cands, poses)
+    assert best_cand is not None
+    _, _, a_best, _, _ = normalize_ellipse(best_cand.ellipse)
+    assert a_best == pytest.approx(a_big_px)
 
 
 def test_small_ellipse_is_rejected_by_residual_when_fit_broken():
@@ -101,10 +107,14 @@ def test_small_ellipse_is_rejected_by_residual_when_fit_broken():
     pose = estimate_pose(broken, K, D, RADIUS, None, DetectorParams())
     _, _, a, _, _ = normalize_ellipse(broken)
     big, _ = _render(np.zeros((3, 1)), np.array([[0.0], [0.0], [2.0]]))
+    _, _, a_big, _, _ = normalize_ellipse(big)
+    box_w = 2.0 * a_big
+    cands = [Candidate(broken, 1.0, box_w), Candidate(big, 2.0, box_w)]
+    poses = [pose, estimate_pose(big, K, D, RADIUS)]
     # 长轴 2a 与真值差 2 倍 -> 残差必然远超 25 px
     assert a > 0
-    best_ell, _ = pick_best([broken, big], [pose, estimate_pose(big, K, D, RADIUS)], 25.0)
-    assert best_ell is not None
+    best_cand, _ = pick_best(cands, poses, 25.0)
+    assert best_cand is not None
 
 
 def test_truncated_ellipse_is_invalid():
@@ -218,3 +228,30 @@ def test_smoother_disabled_window():
     b, _ = sm.update(np.array([0.0, 0.0, 3.0]))
     assert a[2] == pytest.approx(2.0)
     assert b[2] == pytest.approx(3.0)
+
+
+def test_pick_best_uses_bbox_width_not_area():
+    """两个候选都通过宽松约束时，必须选长轴最接近框宽的那个，而不是面积大的。
+
+    【对应实测故障】视频后段出现 z 在 2.9 m 与 4.0 m 之间逐帧跳变，
+    根因是框内存在两个尺寸相差约 40% 的椭圆，两者都通过一致性约束，
+    而"面积最大"并不总是指向篮圈。检测框是篮圈的外接矩形，
+    因此长轴最接近框宽的候选才是目标。
+    """
+    # 真值：2.0 m 处的篮圈
+    rim, _ = _render(np.zeros((3, 1)), np.array([[0.0], [0.0], [2.0]]))
+    # 干扰项：更近、因而投影更大的一段圆弧（模拟背板圆角或网上沿）
+    decoy, _ = _render(np.zeros((3, 1)), np.array([[0.0], [0.0], [1.3]]))
+
+    _, _, a_rim, _, _ = normalize_ellipse(rim)
+    _, _, a_decoy, _, _ = normalize_ellipse(decoy)
+    assert a_decoy > a_rim  # 干扰项面积更大，旧规则会选错
+
+    box_w = 2.0 * a_rim  # 检测框紧贴篮圈外缘
+    cands = [Candidate(decoy, 2.0, box_w), Candidate(rim, 1.0, box_w)]
+    poses = [estimate_pose(c.ellipse, K, D, RADIUS) for c in cands]
+
+    best_cand, _ = pick_best(cands, poses)
+    assert best_cand is not None
+    _, _, a_best, _, _ = normalize_ellipse(best_cand.ellipse)
+    assert a_best == pytest.approx(a_rim)

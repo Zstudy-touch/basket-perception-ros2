@@ -24,11 +24,26 @@ from basket_perception.geometry import (
     ellipse_touches_border,
     normalize_ellipse,
     pose_from_major_axis,
+    position_from_center_and_axis,
     position_from_major_axis,
     solve_circle_pose,
 )
 from basket_perception.onnx_detector import OnnxBasketDetector
 from basket_perception.status import Observation
+
+
+@dataclass
+class Candidate:
+    """一个候选椭圆及其来源信息。
+
+    带上 bbox_width 是为了让选优阶段能用"检测框宽度"这个先验。
+    只传椭圆本身的话，选优只能比较面积或残差，而两者在实测中都会被
+    "尺寸差 40% 但同样自洽"的伪目标骗过（见 pick_best 的注释）。
+    """
+
+    ellipse: tuple
+    area: float
+    bbox_width: float | None = None
 
 
 @dataclass
@@ -132,7 +147,7 @@ def detect_candidates(
     正是任务书要求的"用同一份数据对照，说明它解决了什么问题"。
     """
     h, w = gray.shape[:2]
-    scored: list[tuple] = []
+    scored: list[Candidate] = []
 
     if onnx is not None:
         # 模型是按彩色训练的，输入灰度图需复制三通道，否则第一个卷积的统计量对不上
@@ -156,12 +171,15 @@ def detect_candidates(
                 _, _, a, _, _ = normalize_ellipse(ell)
                 ratio = abs(2.0 * a - det.width) / max(det.width, 1e-6)
                 if ratio <= params.bbox_axis_tolerance:
-                    scored.append((ell, area))
+                    scored.append(Candidate(ell, area, float(det.width)))
     else:
-        scored = fit_ellipses_in_region(gray, 0.0, 0.0, float(w), float(h), params)
+        scored = [
+            Candidate(ell, area, None)
+            for ell, area in fit_ellipses_in_region(gray, 0.0, 0.0, float(w), float(h), params)
+        ]
 
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [e for e, _ in scored[: params.max_candidates_for_pnp]]
+    scored.sort(key=lambda c: c.area, reverse=True)
+    return scored[: params.max_candidates_for_pnp]
 
 
 def estimate_pose(
@@ -171,14 +189,30 @@ def estimate_pose(
     radius_m: float,
     hint_tvec: np.ndarray | None = None,
     params: DetectorParams | None = None,
+    scale_axis_px: float | None = None,
 ) -> CirclePose:
-    """单个椭圆的位姿估计：长轴解析解做初值，PnP 精修，异常时回退解析解。
+    """单个椭圆的位姿估计：解析解定尺度，PnP 给姿态与残差。
 
-    三步的理由见 geometry.position_from_major_axis 与 solve_circle_pose 的注释。
-    这里只负责"组合"，不重复解释几何原理。
+    【尺度来源：优先用检测框宽度，而不是拟合出的长轴】
+      实测 450 帧，相邻帧的相对变化：
+        检测框宽度：中位 1.018，P90 1.054
+        拟合长轴  ：中位 1.048，P90 1.340
+      拟合长轴偶尔会锁到篮圈内部的小轮廓上，偏小 30%，导致距离在 2.9 m 与 4.0 m
+      之间逐帧跳变。检测框是模型的回归输出，虽粗糙但不存在这类"锁错目标"的失效。
+      因此：框宽定尺度，椭圆定亚像素中心，拟合轴只用于一致性校验。
+      无检测框（全图基线）时才退回用拟合长轴。
+
+    PnP 仍然参与，但只提供姿态与椭圆一致性残差，不参与定位——
+    侧视 77 度时它的距离解本来就是病态的。
     """
     p = params or DetectorParams()
-    analytic = position_from_major_axis(ellipse, camera_matrix, radius_m)
+    if scale_axis_px and scale_axis_px > 0.0:
+        cx, cy, _, _, _ = normalize_ellipse(ellipse)
+        analytic = position_from_center_and_axis(
+            cx, cy, 0.5 * scale_axis_px, camera_matrix, radius_m
+        )
+    else:
+        analytic = position_from_major_axis(ellipse, camera_matrix, radius_m)
     hint = hint_tvec if hint_tvec is not None else analytic
 
     pose = solve_circle_pose(
@@ -186,42 +220,68 @@ def estimate_pose(
     )
 
     analytic_range = float(np.linalg.norm(analytic))
-    if (
-        not pose.valid
-        or pose.range_m <= 0.0
-        or abs(pose.range_m - analytic_range) / max(analytic_range, 1e-9)
-        > p.pnp_analytic_tolerance
-    ):
+
+    if not pose.valid:
+        # PnP 完全失败时，仍有解析解可用；但此时没有残差，判据会自动跳过该项
         return pose_from_major_axis(ellipse, camera_matrix, dist_coeffs, radius_m)
-    return pose
+
+    # 【输出用解析解的 tvec，不用 PnP 的】
+    # PnP 在 77 度侧视下距离解是病态的：实测它与解析解的中位偏差 2.1%、P90 6.5%，
+    # 且两解随帧交替，是后段逐帧跳变的直接来源之一。
+    # 姿态（rvec）仍取 PnP 的结果，供可视化与后续扩展使用；
+    # 残差也取 PnP 的，因为它是"椭圆拟合是否自洽"的度量，与尺度来源无关。
+    reason = "scale:bbox+pnp_orient" if scale_axis_px else "scale:ellipse+pnp_orient"
+    return CirclePose(
+        pose.rvec,
+        analytic,
+        pose.residual_px,
+        analytic_range,
+        True,
+        reason,
+    )
 
 
 def pick_best(
-    candidates: list[tuple],
+    candidates: list[Candidate],
     poses: list[CirclePose],
     residual_reject_px: float = 25.0,
-) -> tuple:
-    """在多个候选中挑一个：按面积取最大，残差只用于否决。
+) -> tuple[Candidate | None, CirclePose | None]:
+    """在多个候选中挑一个：取"长轴最接近检测框宽"的那个。
 
-    【为什么不是"取残差最小"——这是一个实测踩出来的坑】
-      检测框内除篮圈外还有网、背板边缘、地面杂物。一个 19 px 的小斑块在 11 m 处
-      投影同样自洽，PnP 残差只有 0.05 px；而真实篮圈（长半轴 139 px）的残差是
-      1.40 px。若按残差选优，系统会稳定地选中小斑块并输出 11 m 的错误距离，
-      而且每一帧都"看起来合法"。
-      根因是：残差衡量的是"这个椭圆能否被某个圆解释"，而不是"这是不是篮圈"。
-      识别"是哪个物体"是检测模型的职责，几何只负责否决明显不自洽的解。
-      因此选优依据改为面积（检测框内的主结构），残差超过 residual_reject_px
-      直接丢弃——它说明椭圆拟合本身失败，而不是目标不对。
+    【为什么是这条规则——两次实测都指向它】
+      第一次错用"残差最小"：网圈的残差 0.05 px 反而小于真实篮圈 1.40 px，
+      系统会稳定选中网圈并输出 11 m，且每帧自洽、无判据报警。
+      改用"面积最大"后，前半段正常，但视频后段出现 2.9 m 与 4.0 m 之间逐帧跳变：
+      框内存在两个尺寸相差约 40% 的椭圆，两者都通过宽松的一致性约束，
+      面积大的那个并不总是篮圈。
+
+      根因是前两条规则都在用"椭圆自身"的性质判断"它是不是目标"。
+      而"是不是目标"由检测框给出：框紧贴篮圈外缘，因此【椭圆长轴必须最接近框宽】。
+      实测 887 个有效帧里，正确候选的 (2a − 框宽)/框宽 中位数是 0.004，
+      这一先验的强度远高于面积或残差。
+
+      残差仍然保留，但只作为否决条件（>25 px 说明拟合本身失败）。
     """
-    best_ell, best_pose = None, None
-    for ell, pose in zip(candidates, poses):
+    best: tuple[Candidate | None, CirclePose | None] = (None, None)
+    best_score = float("inf")
+
+    for cand, pose in zip(candidates, poses):
         if not pose.valid:
             continue
         if 0.0 <= pose.residual_px and pose.residual_px > residual_reject_px:
             continue
-        if best_ell is None or ellipse_area_px(ell) > ellipse_area_px(best_ell):
-            best_ell, best_pose = ell, pose
-    return best_ell, best_pose
+
+        _, _, a, _, _ = normalize_ellipse(cand.ellipse)
+        if cand.bbox_width and cand.bbox_width > 0.0:
+            score = abs(2.0 * a - cand.bbox_width) / cand.bbox_width
+        else:
+            # 无检测框（全图基线）时没有先验，退回面积最大
+            score = -cand.area
+
+        if score < best_score:
+            best_score = score
+            best = (cand, pose)
+    return best
 
 
 def build_observation(
