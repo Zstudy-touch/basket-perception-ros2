@@ -1,0 +1,63 @@
+# basket_detector 参数文件
+#
+# 命名规则：键名与 detector_node.py 中 declare_parameter 的名字严格一致。
+# 改这里不改代码，是刻意设计——调参不应触发重新编译。
+#
+# 【必改项】标了 TODO-MEASURE 的字段必须用现场实测值替换，
+# 否则 README 里"测量依据"这一节无法成立，也会在答辩时被直接问穿。
+
+basket_detector:
+  ros__parameters:
+    # ---------------- 话题 ----------------
+    # 默认值对应 Astra Pro 在常见 ROS 2 驱动下的命名。
+    # 用 `ros2 topic list` 实测确认后再改，不要假设。
+    ir_topic: "/camera/ir/image_raw"
+    depth_topic: "/camera/depth/image_raw"
+    info_topic: "/camera/ir/camera_info"
+    # 原始 sensor_msgs/Image 输入；若 bag 里存的是 CompressedImage 则置 true
+    compressed_input: false
+
+    # ---------------- 坐标系 ----------------
+    target_frame: "base_link"                     # 输出位置所在的坐标系，任务书硬性要求
+    camera_frame: "camera_depth_optical_frame"     # IR 与深度共用的光学系
+    tf_timeout_s: 0.05
+    sync_slop_s: 0.02                              # IR 与深度同步容差，同源驱动可降到 0.005
+
+    # ---------------- 实物尺寸 ----------------
+    # TODO-MEASURE: 用卷尺在三个方向测量篮筐内径取平均后填入。
+    # 0.45 是 FIBA 标准值，仅作占位。此项误差会 1:1 传导为距离误差。
+    basket_inner_diameter_m: 0.45
+
+    # 0 = 按图像编码自动判断（16UC1 视为毫米，32FC1 视为米）
+    # 若实测发现量纲不对（例如距离恒为真实值的 1/1000），在此显式指定
+    depth_scale: 0.0
+
+    # ---------------- 检测 ----------------
+    max_candidates_for_pnp: 5      # 只对最大的若干个候选做 PnP，控制单帧耗时
+    min_contour_points: 30         # 轮廓点数下限，滤掉噪点
+    min_axis_px: 12.0              # 椭圆短半轴下限，太小则拟合不可信
+    prefilter_max_aspect: 5.0      # 进入 PnP 前的粗筛，比正式判据宽松
+
+    # ---------------- 有效性判据 ----------------
+    # 以下六项是"什么时候必须标 INVALID"的量化依据。
+    # 默认值只是初始猜测，必须用 scripts/sweep_thresholds.py 在真实 bag 上重新标定，
+    # 并把最终工作点连同 ROC 曲线一起写进 README。
+    max_aspect: 3.2                # 长短轴比上限：斜视过陡时距离解失稳
+    min_area_ratio: 0.002          # 面积占比下限：太小则噪声主导
+    max_area_ratio: 0.45           # 面积占比上限：太大则边缘被截断
+    max_residual_px: 4.0           # 投影椭圆与观测椭圆的一致性残差上限
+    min_range_m: 0.6               # 结构光量程下限（Astra Pro 标称 0.6 m）
+    max_range_m: 7.5               # 量程上限留 0.5 m 余量
+    max_depth_deviation: 0.25      # PnP 距离与环带深度中值的相对偏差上限
+
+    # 时序跳变判据：默认关闭。手持快速甩动时真实速度可达 4 m/s 以上，
+    # 开启后容易把正常快速运动误判为失效（假阳性）。
+    # 若你的困难工况是"错误匹配到背景圆环"，再打开它。
+    enable_jump_check: false
+    max_jump_speed_mps: 4.0
+
+    # ---------------- 其它 ----------------
+    log_every_n: 15                # 每 N 帧打一行日志，避免刷屏拖慢回放
+    # 逐帧指标落盘路径，留空不记录。阈值标定时填一个路径，
+    # 之后用 scripts/sweep_thresholds.py 离线重算，无需重跑图像处理
+    metrics_csv: ""

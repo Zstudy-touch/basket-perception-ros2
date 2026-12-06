@@ -1,0 +1,82 @@
+# 手机离线采集 + rosbag 回放 参数
+#
+# 数据链路：
+#   手机录 mp4  ->  scripts/video_to_bag.py  ->  rosbag2  ->  replay.launch.py
+# 转换后的 bag 与真实相机录的 bag 在话题结构上完全等价，下游节点无法区分，
+# 因此"离线采集"并不降低系统性质，只是把采集时机与处理时机分开。
+#
+# 本文件中的判据阈值不是拍脑袋的默认值，而是对
+# 测试视频 VID_20261204_180017（1280x720@30fps, 1203 帧）实测后标定的，
+# 具体数字与推导见 docs/results.md。
+
+basket_detector:
+  ros__parameters:
+    # ---------------- 话题 ----------------
+    ir_topic: "/image_raw/compressed"
+    # 留空 = 单目模式：节点不再等待深度流，环带深度校验自动停用
+    depth_topic: ""
+    info_topic: "/camera_info"
+
+    # 手机视频转的 bag 必须用 JPEG 压缩：
+    # 1280x720 原始图每帧 2.8 MB，30 fps 下 1 分钟 5 GB，不压缩不可行
+    compressed_input: true
+
+    # ---------------- 坐标系 ----------------
+    target_frame: "base_link"
+    camera_frame: "camera_optical_frame"
+    tf_timeout_s: 0.05
+    # 图像与内参由同一个脚本写入，时间戳逐帧完全相同，容差可以压到很小；
+    # 放宽反而会引入帧间错配（把第 N 帧的图配上第 N+1 帧的内参）
+    sync_slop_s: 0.005
+
+    # ---------------- 实物尺寸（现场实测） ----------------
+    # 尺度基准用【外径】：拟合的是篮圈外轮廓，检测框也紧贴外缘。
+    # 实测外径 0.495 m、内径 0.450 m，管径 22.5 mm。
+    # 若误用内径，距离会系统性高估约 10%，且任何残差判据都看不出来。
+    basket_outer_diameter_m: 0.495
+    basket_inner_diameter_m: 0.450
+
+    depth_scale: 0.0
+
+    # ---------------- 检测 ----------------
+    max_candidates_for_pnp: 5
+    min_contour_points: 30
+    # 实测：1280x720 下 4 m 处篮圈短轴约 18 px，下限取 8 以免先被预筛丢掉
+    min_axis_px: 8.0
+    # 侧视是常态：实测本视频长短轴比 3.0~6.0，上限必须放宽到 9，
+    # 否则整段数据都会在预筛阶段被丢弃，表现为"模型明明检到了却没有输出"
+    prefilter_max_aspect: 9.0
+
+    # ---------------- ONNX 检测模型 ----------------
+    # 关闭时：全图 Canny + 椭圆拟合 = baseline
+    # 开启时：模型给出候选框，框内仍做椭圆拟合 + 位姿解算 = 改进版
+    # 两条路径共用同一套几何代码，因此实验差异可干净归因于候选区域
+    #
+    # onnx_model 故意留空：YAML 不支持路径替换，写绝对路径会让仓库换台机器就跑不了。
+    # 用 launch 参数注入：  model_path:=/abs/path/models/basket_yolov8_448.onnx
+    use_onnx: false
+    onnx_model: ""
+    onnx_conf: 0.35
+    onnx_iou: 0.45
+    onnx_input_size: 0          # 0 = 用模型自带的静态尺寸（本模型 448x448）
+    onnx_format: "auto"         # auto / xyxy6 / yolov5 / yolov8
+    onnx_class_ids: ""          # 本模型单类别"篮筐"，留空即全取
+
+    # ---------------- 有效性判据 ----------------
+    # 长短轴比上限 12：对应圆平面法向与光轴夹角约 85 度。
+    # 比这更极端时可见弧段已接近一条直线，长轴长度本身也开始失真。
+    max_aspect: 12.0
+    min_area_ratio: 0.0006      # 约对应 6 m 处的篮圈，再小则拟合被噪声主导
+    max_area_ratio: 0.45
+    max_residual_px: 4.0
+    min_range_m: 0.8
+    max_range_m: 8.0
+    max_depth_deviation: 0.25   # 单目下不生效
+
+    # 手持快速移动时会真的出现帧间大跳变，此时输出标记为 INVALID 更诚实。
+    # 6 m/s 是手持速度上限的 10 倍以上，正常运动不会触发，只有错误解会触发。
+    enable_jump_check: true
+    max_jump_speed_mps: 6.0
+
+    log_every_n: 15
+    metrics_csv: ""

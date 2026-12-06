@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""离线评估：在手机上录制的视频上跑完整感知链路，逐帧输出指标。
+
+【为什么需要这个脚本】
+  任务书要求"可复现"和"有效/无效要分清"。这两条都不能靠肉眼看录屏来说明，
+  必须给出一组可重算的数字：多少帧检到了、多少帧被判为有效、距离序列抖动多大、
+  被判无效的帧分别因为哪一条判据。
+
+  本脚本不依赖 ROS，因此可以在标定内参之前先在任意机器上跑通，
+  也可以作为 CI 的一部分验证改动没有破坏精度。
+
+【与实时节点的一致性】
+  检测与解算全部调用 basket_perception.pipeline，与 detector_node 共用同一份实现。
+  唯一的差别是这里不做 TF 变换，直接输出相机坐标系下的位置，
+  并在 CSV 里额外保留椭圆轴长等中间量，便于事后归因。
+
+用法：
+  python3 scripts/eval_offline.py --video ~/v.mp4 \\
+      --model models/basket_yolov8_448.onnx --calib ~/calib/mono.yaml \\
+      --out results/eval.csv
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+# 允许直接以脚本方式运行（无需 colcon build）
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from basket_perception.onnx_detector import OnnxBasketDetector  # noqa: E402
+from basket_perception.pipeline import (  # noqa: E402
+    DetectorParams,
+    build_observation,
+    detect_candidates,
+    estimate_pose,
+    pick_best,
+)
+from basket_perception.status import (  # noqa: E402
+    STATUS_MEASURED,
+    Thresholds,
+    evaluate,
+    status_name,
+)
+
+
+def load_camera(path: str | None, width: int, height: int, fx: float) -> tuple[np.ndarray, np.ndarray]:
+    """读取内参。没有标定文件时用 fx 构造一个"主点在图像中心"的近似内参。
+
+    为什么要允许近似内参：主点偏差主要造成方位角偏差，对距离的影响是二阶的；
+    而 fx 直接决定尺度，一阶影响距离。因此"fx 必须实测，主点可以先用中心"是一个
+    有物理依据的折中，但必须在校准记录里写明用了哪种。
+    """
+    if path:
+        import yaml
+
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        K = np.array(data["camera_matrix"], dtype=np.float64).reshape(3, 3)
+        D = np.array(data.get("dist_coeffs", [0, 0, 0, 0, 0]), dtype=np.float64).reshape(-1, 1)
+        return K, D
+
+    if fx <= 0.0:
+        raise SystemExit(
+            "必须提供 --calib 标定文件或 --fx 焦距像素值。\n"
+            "  标定：python3 scripts/calibrate_from_images.py --images ~/calib_photos --out ~/calib/mono.yaml\n"
+            "  或已知焦距时：--fx 950"
+        )
+    K = np.array(
+        [[fx, 0.0, width / 2.0], [0.0, fx, height / 2.0], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    return K, np.zeros((5, 1), dtype=np.float64)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="离线评估篮筐三维定位链路")
+    ap.add_argument("--video", required=True, help="输入视频")
+    ap.add_argument("--model", default="", help="ONNX 模型；留空则走全图几何基线")
+    ap.add_argument("--calib", default="", help="内参 YAML（camera_matrix / dist_coeffs）")
+    ap.add_argument("--fx", type=float, default=0.0, help="无标定文件时的焦距（像素）")
+    ap.add_argument("--diameter", type=float, default=0.495, help="篮圈外径（米），拟合的是外轮廓")
+    ap.add_argument("--conf", type=float, default=0.35, help="检测置信度阈值")
+    ap.add_argument("--out", default="", help="输出 CSV 路径；留空只打印汇总")
+    ap.add_argument("--limit", type=int, default=0, help="只处理前 N 帧（0=全部）")
+    ap.add_argument("--stride", type=int, default=1, help="抽帧步长，用于快速试验")
+    # 侧视是手机手持场景的常态：实测长短轴比 3~6，阈值必须按实际数据给，
+    # 用相机正对场景的默认值（3.2）会把九成帧判为失效，那是阈值错而不是数据差
+    ap.add_argument("--max-aspect", type=float, default=12.0, help="长短轴比上限")
+    ap.add_argument("--min-range", type=float, default=0.8, help="有效距离下限（米）")
+    ap.add_argument("--max-range", type=float, default=8.0, help="有效距离上限（米）")
+    ap.add_argument("--max-residual", type=float, default=4.0, help="椭圆一致性残差上限（像素）")
+    ap.add_argument("--bbox-tol", type=float, default=0.35, help="椭圆长轴与检测框宽的允许相对偏差")
+    ap.add_argument(
+        "--dump-video",
+        default="",
+        help="把拟合结果画在画面上输出为新视频，用于人工核对拟合的是不是篮圈",
+    )
+    args = ap.parse_args()
+
+    cap = cv2.VideoCapture(args.video)
+    if not cap.isOpened():
+        raise SystemExit(f"无法打开视频：{args.video}")
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+
+    K, D = load_camera(args.calib, width, height, args.fx)
+    radius = 0.5 * args.diameter
+
+    onnx = None
+    if args.model:
+        onnx = OnnxBasketDetector(
+            args.model, conf_thres=args.conf, output_format="auto"
+        )
+        print(onnx.describe())
+
+    params = DetectorParams(bbox_axis_tolerance=args.bbox_tol)
+    th = Thresholds(
+        max_aspect=args.max_aspect,
+        min_range_m=args.min_range,
+        max_range_m=args.max_range,
+        max_residual_px=args.max_residual,
+    )
+
+    rows: list[dict] = []
+    writer = None
+    if args.dump_video:
+        Path(args.dump_video).parent.mkdir(parents=True, exist_ok=True)
+        writer = cv2.VideoWriter(
+            args.dump_video,
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            fps / max(args.stride, 1),
+            (width, height),
+        )
+    frame_idx = 0
+    processed = 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        if frame_idx % args.stride != 0:
+            frame_idx += 1
+            continue
+
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        candidates = detect_candidates(gray, onnx, params)
+        poses = [estimate_pose(e, K, D, radius, None, params) for e in candidates]
+        best_ell, best_pose = pick_best(candidates, poses)
+
+        if best_pose is None:
+            from basket_perception.status import Observation
+
+            # 离线评估不存在 TF 问题，必须显式置 True，
+            # 否则无候选会被误报成 tf_unavailable，掩盖真正的原因
+            obs = Observation(has_candidate=False, tf_ok=True)
+            verdict = evaluate(obs, th)
+            row = dict(
+                frame=frame_idx,
+                t=frame_idx / fps,
+                status=status_name(verdict.status),
+                reason=verdict.reason,
+                confidence=verdict.confidence,
+                method="none",
+                u=math.nan,
+                v=math.nan,
+                x=math.nan,
+                y=math.nan,
+                z=math.nan,
+                axis_major=math.nan,
+                axis_minor=math.nan,
+                aspect=math.nan,
+                area_ratio=math.nan,
+                residual=math.nan,
+                truncated=0,
+            )
+        else:
+            from basket_perception.geometry import normalize_ellipse
+
+            obs = build_observation(best_ell, best_pose, gray.shape[:2])
+            cx, cy, a, b, _ = normalize_ellipse(best_ell)
+            obs.tf_ok = True  # 离线评估不涉及 TF，视为可用
+            verdict = evaluate(obs, th)
+            tv = best_pose.tvec.ravel()
+            row = dict(
+                frame=frame_idx,
+                t=frame_idx / fps,
+                status=status_name(verdict.status),
+                reason=verdict.reason,
+                confidence=verdict.confidence,
+                method=best_pose.reason,
+                u=cx,
+                v=cy,
+                x=float(tv[0]),
+                y=float(tv[1]),
+                z=float(tv[2]),
+                axis_major=2 * a,
+                axis_minor=2 * b,
+                aspect=obs.aspect,
+                area_ratio=obs.area_ratio,
+                residual=obs.residual_px,
+                truncated=int(obs.truncated),
+            )
+
+        rows.append(row)
+
+        if writer is not None:
+            vis = frame.copy()
+            if best_ell is not None:
+                color = (0, 220, 0) if row["status"] == "MEASURED" else (0, 0, 230)
+                cv2.ellipse(vis, best_ell, color, 2)
+                cv2.drawMarker(
+                    vis,
+                    (int(row["u"]), int(row["v"])),
+                    color,
+                    cv2.MARKER_CROSS,
+                    18,
+                    2,
+                )
+            label = f'{row["status"]}  z={row["z"]:.2f}m' if not math.isnan(row["z"]) else row["status"]
+            cv2.putText(vis, label, (16, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 4)
+            cv2.putText(vis, label, (16, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, color if best_ell is not None else (0, 0, 230), 2)
+            if not math.isnan(row["aspect"]):
+                sub = f'aspect={row["aspect"]:.2f} res={row["residual"]:.2f}px'
+                cv2.putText(vis, sub, (16, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 3)
+                cv2.putText(vis, sub, (16, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1)
+            writer.write(vis)
+        processed += 1
+        if args.limit and processed >= args.limit:
+            break
+        frame_idx += 1
+
+    cap.release()
+    if writer is not None:
+        writer.release()
+        print(f"可视化视频已写入 {args.dump_video}")
+
+    # ---------------- 汇总 ----------------
+    total = len(rows)
+    measured = [r for r in rows if r["status"] == "MEASURED"]
+    reasons: dict[str, int] = {}
+    for r in rows:
+        if r["status"] != "MEASURED":
+            key = r["reason"].split(":")[0]
+            reasons[key] = reasons.get(key, 0) + 1
+
+    print(f"\n总帧数 {total}")
+    print(f"MEASURED {len(measured)} 帧 ({len(measured) / max(total, 1) * 100:.1f}%)")
+    methods: dict[str, int] = {}
+    for r in measured:
+        methods[r["method"]] = methods.get(r["method"], 0) + 1
+    if methods:
+        print("解算方式分布: " + ", ".join(f"{k}={v}" for k, v in sorted(methods.items())))
+    if reasons:
+        print("INVALID 原因分布:")
+        for k, v in sorted(reasons.items(), key=lambda kv: -kv[1]):
+            print(f"  {k:24s} {v:5d} 帧 ({v / total * 100:.1f}%)")
+
+    if len(measured) >= 3:
+        z = np.array([r["z"] for r in measured], dtype=np.float64)
+        # 抖动用中位绝对偏差：对个别跳变帧不敏感，比标准差更能反映"常态抖动"
+        med = float(np.median(z))
+        mad = float(np.median(np.abs(z - med)))
+        print(
+            f"\n距离 z: 中位 {med:.3f} m, 范围 [{z.min():.3f}, {z.max():.3f}] m, "
+            f"MAD {mad * 1000:.1f} mm ({mad / med * 100:.2f}%)"
+        )
+        # 相邻帧变化量：反映输出是否平滑，异常增大会在录屏里表现为坐标轴跳动
+        dz = np.abs(np.diff(z))
+        if dz.size:
+            print(f"相邻帧 |Δz|: 中位 {np.median(dz) * 1000:.1f} mm, 95分位 {np.percentile(dz, 95) * 1000:.1f} mm")
+
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            w.writeheader()
+            w.writerows(rows)
+        print(f"\n逐帧结果已写入 {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
