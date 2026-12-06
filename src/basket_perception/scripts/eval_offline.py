@@ -65,7 +65,10 @@ def load_camera(path: str | None, width: int, height: int, fx: float) -> tuple[n
         # 在这里各写一份解析逻辑的话，迟早会出现"标定能用、评估报错"
         from basket_perception.intrinsics import load_camera_yaml
 
-        K, D, _ = load_camera_yaml(path)
+        K, D, raw = load_camera_yaml(path)
+        if str(raw.get("calibration_method", "")).startswith("nominal"):
+            unc = float(raw.get("fx_uncertainty_rel", 0.05)) * 100
+            print(f"内参为标称值（±{unc:.0f}%），距离为系统性偏差", file=sys.stderr)
         return K, D
 
     if fx <= 0.0:

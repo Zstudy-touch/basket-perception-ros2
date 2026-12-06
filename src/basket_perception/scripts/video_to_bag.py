@@ -66,8 +66,18 @@ def build_camera_info(model: dict, frame_id: str, stamp_s: float,
 
     # 统一走 intrinsics 模块解析：两种标定工具写出的格式不同，
     # 此处若不兼容，症状是"标定成功但转 bag 报 KeyError"，很容易误判
-    k, d_vec, _ = parse_camera_dict(model)
+    k, d_vec, raw = parse_camera_dict(model)
     d = d_vec.reshape(-1)
+
+    # 标称内参会让距离整体偏约 ±5%（系统性，不是抖动）。
+    # 只提示一次，不阻断——相对比较不受影响，但绝对精度要按此打折。
+    if str(raw.get("calibration_method", "")).startswith("nominal"):
+        unc = float(raw.get("fx_uncertainty_rel", 0.05)) * 100
+        print(
+            f"内参为标称值（±{unc:.0f}%），距离存在系统性偏差；"
+            "相对比较可用，绝对精度需按此折算。",
+            file=sys.stderr,
+        )
 
     if abs(scale - 1.0) > 1e-9:
         k[0, 0] *= scale

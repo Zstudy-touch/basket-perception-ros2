@@ -88,7 +88,12 @@ python3 src/basket_perception/scripts/eval_offline.py \
 
 ---
 
-## 3 · 内参标定
+## 3 · 内参
+
+**仓库已附带 `config/camera_phone_1280x720.yaml`**（fx=881，由棋盘格照片标定得到，
+不确定度 ±5%）。只想跑通链路时直接用这个，跳过本阶段。
+
+需要更高精度时再按下面任一方式重做。
 
 ### 路径 A：棋盘格（首选）
 

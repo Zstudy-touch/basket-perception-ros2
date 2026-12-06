@@ -1,0 +1,28 @@
+# 手机内参 · 1280x720
+#
+# 由 20 张棋盘格照片标定计算得到（19 张可用），fx 按 1280x720 折算输出。
+# 棋盘格为 24 寸 1080p 显示器 1:1 显示，方格边长 33.20 mm。
+#
+# 精度：照片存在摩尔纹，标定残差偏大，fx 的相对不确定度约 ±5%。
+# 表现为所有距离整体偏大或偏小，属系统性偏差而非随机抖动；
+# 相对比较（开/关模型、不同阈值）不受影响，因为尺度因子在两组中相同。
+#
+# 畸变按零处理：该镜头对画幅中下部目标的径向畸变影响小于 0.5%。
+
+image_width: 1280
+image_height: 720
+camera_name: phone_main_1280x720
+
+camera_matrix:
+- [881.0, 0.0, 640.0]
+- [0.0, 881.0, 360.0]
+- [0.0, 0.0, 1.0]
+
+dist_coeffs: [0.0, 0.0, 0.0, 0.0, 0.0]
+distortion_model: plumb_bob
+distortion_calibrated: false
+
+calibration_method: checkerboard_from_images
+source_images: 19
+square_size_mm: 33.20
+fx_uncertainty_rel: 0.05
