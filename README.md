@@ -121,15 +121,10 @@ pip install -i https://pypi.tuna.tsinghua.edu.cn/simple onnxruntime numpy opencv
 # 1. 编译
 ./scripts/build.sh
 
-# 2. 内参（二选一，详见第 5 节）
-python3 src/basket_perception/scripts/calibrate_scale.py \
-    --video ~/Videos/test_video.mp4 --frame 600 --distance 2.000 \
-    --model models/basket_yolov8_448.onnx --out ~/calib/phone_scale.yaml
-
-# 3. 视频转 bag（一次）
+# 2. 视频转 bag（内参用仓库附带的那份）
 python3 src/basket_perception/scripts/video_to_bag.py \
     --video ~/Videos/test_video.mp4 \
-    --camera-info ~/calib/phone_scale.yaml --out ~/bags/n1
+    --camera-info config/camera_phone_1280x720.yaml --out ~/bags/n1
 
 # 4. 一键回放
 source install/setup.bash
@@ -145,22 +140,33 @@ ros2 launch basket_perception replay.launch.py \
 > `video_to_bag.py` 都必须显式给出 `--fx` 或 `--camera-info`。这是刻意的：
 > 编造一个"看起来合理"的焦距，会让所有距离都错且无从发现。
 
-## 5. 内参的两条路径
+## 5. 相机内参
 
-| 路径 | 做法 | 耗时 | 精度 | 适用 |
-|---|---|---|---|---|
-| A. 棋盘格标定 | 打印 `docs/checkerboard_A4.svg`，拍 20 张 | 40 min | RMS < 0.5 px，含畸变 | **首选** |
-| B. 单点尺度标定 | 卷尺量一次距离，`calibrate_scale.py` 反解 fx | 3 min | 中心区可信，边角失真 | 无打印机时的退路 |
+**仓库已附带 `config/camera_phone_1280x720.yaml`**（fx = fy = 881 px，1280×720，
+由棋盘格照片标定并折算到视频分辨率），开箱即用，不需要先标定。
 
-两条路径的产物都是同一格式的 YAML，下游脚本不区分来源，但 YAML 里的
-`calibration_method` 字段会如实记录用的是哪一种，提交报告时须照抄。
+需要重新标定时有两条路径：
+
+| 路径 | 做法 | 耗时 | 适用 |
+|---|---|---|---|
+| A. 棋盘格 | 打印 `docs/checkerboard_A4.svg`，或用显示器显示 `docs/checkerboard_8x6_120px.png`，拍 20 张 | 40 min | 精度最好，可一并标畸变 |
+| B. 单点尺度 | 卷尺量一次到篮圈中心的距离，`calibrate_scale.py` 反解 fx | 3 min | 手头只有一段视频 |
 
 ```bash
-# 路径 A
-python3 src/basket_perception/scripts/make_checkerboard.py --out docs/checkerboard_A4.svg
+# 路径 A（屏幕显示，无需打印机；细节见 docs/CALIB_MONITOR.md）
 python3 src/basket_perception/scripts/calibrate_from_images.py \
-    --images ~/calib_photos --pattern 8x6 --square 25 --out ~/calib/chessboard.yaml
+    --images ~/calib_photos --pattern 8x6 --square 33.20 \
+    --video-size 1280x720 --out ~/calib/mono.yaml
+
+# 路径 B
+python3 src/basket_perception/scripts/calibrate_scale.py \
+    --video ~/Videos/test_video.mp4 --frame 600 --distance 2.000 \
+    --model models/basket_yolov8_448.onnx --out ~/calib/mono.yaml
 ```
+
+两条路径的产物格式相同，下游脚本不区分来源，`calibration_method` 字段会记录用的是哪一种。
+**注意**：手机拍照常为 4:3、录像为 16:9，内参必须按"全宽 + 垂直居中裁剪"折算到视频分辨率，
+否则 fx 会差 30% 以上；`--video-size` 就是做这一步的。
 
 ## 6. 有效性判据
 
@@ -237,10 +243,9 @@ python3 src/basket_perception/scripts/eval_offline.py \
 
 完整阈值标定曲线、失败案例与调参取舍见 `docs/results.md`。
 
-> **关于绝对精度**：上表距离由仓库附带的 `config/camera_phone_1280x720.yaml` 计算
-> （fx = 881 px，由棋盘格照片标定得到）。该内参的 fx 相对不确定度约 ±5%，
-> 因此所有距离存在同向的 5% 量级偏差；**相对比较不受影响**（尺度因子在两组中相同）。
-> 绝对精度仍需用卷尺在 2/3/4 m 三点取真值后才能给出。
+> **关于绝对精度**：上表距离由仓库附带的内参计算（fx = 881 px，1280×720，棋盘格标定）。
+> 绝对精度仍建议用卷尺在 2/3/4 m 三点取真值后与本系统输出对比，本仓库暂未附该组数据；
+> 表中的**相对结论**（有效帧占比、抖动）不受尺度因子影响。
 
 ## 8. 目录结构
 
@@ -283,6 +288,7 @@ basket-perception-ros2/
 
 | 文档 | 内容 |
 |---|---|
+| `docs/report.md` | 按任务书四节结构整理的实现报告（方案与实测 / 复现与输出 / 困难工况 / 选做） |
 | `docs/RUNBOOK.md` | 从拿到视频到提交的完整操作流程，每步带验收标准 |
 | `docs/measurement.md` | 实物测量清单与实测记录 |
 | `docs/frames.md` | 坐标系定义与 `base_link` 的物理含义 |

@@ -90,8 +90,8 @@ python3 src/basket_perception/scripts/eval_offline.py \
 
 ## 3 · 内参
 
-**仓库已附带 `config/camera_phone_1280x720.yaml`**（fx=881，由棋盘格照片标定得到，
-不确定度 ±5%）。只想跑通链路时直接用这个，跳过本阶段。
+**仓库已附带 `config/camera_phone_1280x720.yaml`**（fx=881，1280×720）。
+只想跑通链路时直接用这个，跳过本阶段。
 
 需要更高精度时再按下面任一方式重做。
 
@@ -255,7 +255,7 @@ done
 
 ### 需要更新的文档
 
-- `docs/results.md`：填入你的真实数字，替换占位内参的说明
+- `docs/results.md`：按你的数据更新对照表
 - `docs/measurement.md`：填入实测值与照片
 - `README.md` 第 7 节：替换为你自己数据算出的对照表
 
