@@ -295,3 +295,17 @@ git ls-files | grep -E "\.(bag|db3|mp4)$" && echo "错误：数据文件被纳�
 1. **可复现** → `replay.launch.py` 一条命令；bag 不含在本仓库，但 `video_to_bag.py`
    能从同一段视频生成逐帧一致的 bag
 2. **有效与无效分清** → `status.py` 的八条判据 + `results.md` 的原因分布统计
+
+---
+
+## 附 · 生成演示片（1~2 分钟）
+
+```bash
+PYTHONPATH=src/basket_perception python3 src/basket_perception/scripts/make_demo_video.py \
+    --video <原视频> --model models/basket_yolov8_448.onnx \
+    --calib config/camera_phone_1280x720.yaml \
+    --out results/demo.mp4 --csv results/demo.csv
+```
+
+**验收标准**：片长 70~90 s；左上角三态与三维位置随画面变化；失效时段能看到原因字幕；
+片尾统计与 `demo.csv` 一致。

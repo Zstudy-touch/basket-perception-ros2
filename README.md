@@ -255,6 +255,23 @@ python3 src/basket_perception/scripts/eval_offline.py \
 
 完整阈值标定曲线、失败案例与调参取舍见 `docs/results.md`。
 
+### 7.2 演示片（三维位置 + 结果状态）
+
+```bash
+python3 src/basket_perception/scripts/make_demo_video.py \
+    --video ~/Videos/VID_20261204_175837.mp4 \
+    --model models/basket_yolov8_448.onnx \
+    --calib config/camera_phone_1280x720.yaml \
+    --out results/demo.mp4 --csv results/demo.csv
+```
+
+画面左上按 `base_link` 口径（x 前 / y 左 / z 上）显示三维位置与三态，检测框与十字同色；
+底部在失效原因首次出现时弹出说明。判据阈值直接读 `params_phone.yaml`，与节点同一份，
+不会出现"演示一套、指标另一套"。
+
+同一段 2132 帧（仰视 + 侧视 + 贴近）的统计：`MEASURED` **94.9%**、`PREDICTED` 0.9%、
+`INVALID` 4.1%（距离越界 75 帧、贴边截断 13 帧）。
+
 > **关于绝对精度**：三点卷尺核验（帧 120 / 430 / 600，真值 1.940 / 2.170 / 2.930 m）
 > 显示相对误差为 −1.7%、−1.7%、−1.7%，成分为尺度因子的**系统性偏差**（fx 偏低约 1.7%），
 > 与随机抖动无关；按 k = 1.017 修正后三点残差 ≤ 1.3 mm。
