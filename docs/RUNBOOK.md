@@ -80,7 +80,8 @@ python3 src/basket_perception/scripts/eval_offline.py \
 按 `docs/measurement.md` 执行。两项必测：
 
 1. **篮圈外径**：过圆心量三个方向取平均。**这是尺度基准，量错 1 mm，4 m 处错 8 mm。**
-2. **距离真值**：在 2 / 3 / 4 m 各标一个位置，量光心到篮圈中心的直线距离。
+2. **距离真值**：在约 1.9 / 2.2 / 2.9 m 各标一个位置（对应测试视频第 120 / 430 / 600 帧
+   的站位），量光心到篮圈中心的直线距离。
 
 **验收标准**：三个方向的外径读数极差 ≤ 4 mm；三个距离真值记录到毫米。
 
@@ -212,7 +213,7 @@ python3 src/basket_perception/scripts/eval_offline.py \
     --calib ~/calib/chessboard.yaml --out results/accuracy.csv
 ```
 
-把第 2 阶段的距离真值填进 `docs/results.md` 第 5 节，算出绝对误差。
+把第 2 阶段的距离真值填进 `docs/results.md` 第 6 节，算出绝对误差与修正系数。
 
 **验收标准**：2/3/4 m 三点的误差都被记录；误差随距离的变化趋势有解释
 （通常是随距离平方增长，因为像素量化误差被放大）。
