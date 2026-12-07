@@ -69,7 +69,7 @@ class BasketDetector(Node):
         # 30 fps 下 1 分钟就是 11 GB，不可行；JPEG 压缩后约 200 KB/帧，差两个数量级。
         self.declare_parameter("compressed_input", False)
 
-        # ---------- 实物尺寸（必须现场实测后填入，见 docs/measurement.md） ----------
+        # ---------- 实物尺寸（必须现场实测后填入；本仓库的实测值见 docs/report.md 第 1 节） ----------
         # 【尺度基准用外径而不是内径】拟合出的椭圆是篮圈的【外轮廓】——
         # 检测框紧贴外缘、Canny 找到的最强闭合边缘也是外缘与背景的边界。
         # 本篮圈实测外径 0.495 m、内径 0.450 m，管径 22.5 mm。
@@ -235,7 +235,7 @@ class BasketDetector(Node):
         # 这样同一份代码既能吃深度相机，也能吃任意 UVC 摄像头（含笔记本内置摄像头），
         # 切换只改参数、不改代码——这是"一套代码两种数据源"的关键前提。
         # 单目模式的代价：环带深度校验停用，判据由六条降为五条，
-        # 尺度完全依赖实测内径，因此 measurement.md 的 A1 项精度要求更高。
+        # 尺度完全依赖外径的实测精度（本篮圈 0.495 m），量错 1 mm 在 4 m 处就是 8 mm。
         depth_topic = str(self._p("depth_topic")).strip()
         self._mono = not depth_topic
 

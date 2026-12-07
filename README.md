@@ -82,7 +82,7 @@ x = (u_c − cx0) · z / fx      y = (v_c − cy0) · z / fy
 
 管径 22.5 mm，外径 0.495 m、内径 0.450 m，相差 10%。若拟合外轮廓却用内径做尺度，
 距离会系统性高估 10%，**而且任何残差判据都看不出来**——这是本项目最容易踩、也最难
-自查的一个坑。详见 `docs/measurement.md`。
+自查的一个坑。测量方式与实测值见 `docs/report.md` 第 1 节。
 
 ## 3. 系统架构
 
@@ -117,9 +117,9 @@ detector_node
 `base_link → camera_link` 的平移与旋转默认全为 0，即认为光心与机身中心重合；
 `camera_link → camera_optical_frame` 是固定的光学系旋转（roll −90°、yaw −90°），由 REP-103/105 规定。
 
-忽略光心偏移会让结果整体平移约 1 cm。该误差**小于内参未标定带来的 ±6%**，
-因此当前取 0 并在 `docs/frames.md` 第 5 节明确记录了这一取舍及其量级。
-换成相机支架后，改填 `cam_x/y/z` 即可，代码不动。
+忽略光心偏移会让结果整体平移约 1 cm，在 3 m 处对应 0.3%，
+远小于尺度项（1.7%）的影响，因此当前取 0。换成相机支架后，
+改填 `cam_x/y/z` 即可，代码不动。
 
 ## 4. 快速开始
 
@@ -160,11 +160,11 @@ ros2 launch basket_perception replay.launch.py \
 
 | 路径 | 做法 | 耗时 | 适用 |
 |---|---|---|---|
-| A. 棋盘格 | 打印 `docs/checkerboard_A4.svg`，或用显示器显示 `docs/checkerboard_8x6_120px.png`，拍 20 张 | 40 min | 精度最好，可一并标畸变 |
+| A. 棋盘格 | 打印 A4 棋盘格（8×6、方格 30 mm），或用显示器 1:1 显示同尺寸图案，拍 20 张 | 40 min | 精度最好，可一并标畸变 |
 | B. 单点尺度 | 卷尺量一次到篮圈中心的距离，`calibrate_scale.py` 反解 fx | 3 min | 手头只有一段视频 |
 
 ```bash
-# 路径 A（屏幕显示，无需打印机；细节见 docs/CALIB_MONITOR.md）
+# 路径 A（屏幕显示，无需打印机）
 python3 src/basket_perception/scripts/calibrate_from_images.py \
     --images ~/calib_photos --pattern 8x6 --square 33.20 \
     --video-size 1280x720 --out ~/calib/mono.yaml
@@ -210,7 +210,7 @@ python3 src/basket_perception/scripts/calibrate_scale.py \
 
 保持上限写死在参数里（`max_hold_frames`），并且**不做任何速度外推**：
 篮圈在侧视时姿态不可观测（长短轴比 > 6 时椭圆接近直线），速度模型不可靠，
-外推只会产生"看起来连续但已经错了"的轨迹。这一条与 `docs/design.md` D9 一致。
+外推只会产生"看起来连续但已经错了"的轨迹。这一条与第 6.1 节的保持上限是同一取舍。
 
 ## 7. 实测结果
 
@@ -297,7 +297,7 @@ basket-perception-ros2/
 │       ├── scripts/                标定、格式转换、评估、扫参、棋盘格
 │       └── test/                   单元测试
 ├── scripts/                        仓库级一键脚本
-├── docs/                           RUNBOOK / measurement / results / design
+├── docs/                           实现报告与实测结果
 └── data/                           本地数据（gitignore）
 ```
 
@@ -319,12 +319,7 @@ basket-perception-ros2/
 | 文档 | 内容 |
 |---|---|
 | `docs/report.md` | 按任务书四节结构整理的实现报告（方案与实测 / 复现与输出 / 困难工况 / 选做） |
-| `docs/RUNBOOK.md` | 从拿到视频到提交的完整操作流程，每步带验收标准 |
-| `docs/measurement.md` | 实物测量清单与实测记录 |
-| `docs/frames.md` | 坐标系定义与 `base_link` 的物理含义 |
-| `docs/CALIB_MONITOR.md` | 用显示器做内参标定的完整流程（含摩尔纹与缩放排查） |
-| `docs/results.md` | 阈值标定、对照实验、失败案例的真实数字 |
-| `docs/design.md` | 关键设计决策与其被否决的备选方案 |
+| `docs/results.md` | 实验数字的来源、重算命令与失败案例 |
 
 ## 11. 许可
 
