@@ -66,7 +66,7 @@ PY
 
 ```bash
 python3 src/basket_perception/scripts/eval_offline.py \
-    --video 你的视频.mp4 --model models/basket_yolov8_448.onnx --fx 950 --limit 1 \
+    --video 你的视频.mp4 --model models/basket_yolov8_448.onnx --calib config/camera_phone_1280x720.yaml --limit 1 \
     --dump-video results/check.mp4
 ```
 

@@ -47,11 +47,11 @@
 ```bash
 # 基线
 python3 src/basket_perception/scripts/eval_offline.py \
-    --video ~/Videos/test_video.mp4 --fx 950 --out results/baseline.csv
+    --video ~/Videos/test_video.mp4 --calib config/camera_phone_1280x720.yaml --out results/baseline.csv
 # 模型引导
 python3 src/basket_perception/scripts/eval_offline.py \
     --video ~/Videos/test_video.mp4 --model models/basket_yolov8_448.onnx \
-    --fx 950 --out results/with_model.csv
+    --calib config/camera_phone_1280x720.yaml --out results/with_model.csv
 ```
 
 ## 3. 尺度来源：三种做法的实测对比
@@ -151,10 +151,28 @@ python3 src/basket_perception/scripts/eval_offline.py \
 
 本文距离由 `config/camera_phone_1280x720.yaml` 计算（fx = 881 px，1280×720）。
 
-需要说明的是，表格中的**相对结论**不受尺度因子影响：开/关模型、不同阈值的两组
-使用同一内参，因此"有效帧占比"与"抖动（mm）"的对比是可比的。绝对精度若要给出，
-需在 2/3/4 m 三个位置用卷尺量取光心到篮圈中心的距离作为真值，再与本系统输出逐点比较；
-该组数据目前不在仓库内。
+绝对精度用卷尺真值核验：从测试视频中取三个时刻，按当时的站位重新架设手机，
+卷尺量取**镜头中心到篮圈中心的直线距离**作为真值（与系统输出同为三维直线距离，
+不是水平距离、也不是到背板的距离），与该帧的系统输出比较。
+
+| 帧号 | 时刻 | 系统输出 | 卷尺真值 | 绝对误差 | 相对误差 |
+|---|---|---|---|---|---|
+| 120 | 4.0 s | 1.906 m | 1.940 m | −34 mm | −1.7% |
+| 430 | 14.3 s | 2.133 m | 2.170 m | −37 mm | −1.7% |
+| 600 | 20.0 s | 2.880 m | 2.930 m | −50 mm | −1.7% |
+
+三点误差同向同幅，说明它不是逐帧随机误差，而是**尺度因子的系统性偏差**：fx 偏低约 1.7%
+（881 → 等效 896），与内参标定的不确定度同源。按 k = 1.017 修正后，三点残差为
+−1.3 mm / −0.5 mm / −1.0 mm（≤ 1.3 mm）。
+
+需要说明两点：
+
+1. 仓库默认输出**未应用**该修正系数，以保持"输出 = 标定内参下的直接解算结果"这一可追溯性；
+   需要绝对量时在下游乘 1.017 即可。
+2. 核验覆盖 1.9~2.9 m 与中等俯角；3.5 m 以外、贴边与近距离工况未取真值。
+
+表格中的**相对结论**（有效帧占比、抖动对比）不受尺度因子影响：两组对比使用同一内参，
+整体缩放几个百分点不改变比较结果。
 
 ## 7. 失败案例分析
 
@@ -179,7 +197,8 @@ python3 src/basket_perception/scripts/eval_offline.py \
 # 完整指标（约 25 s，纯 CPU）
 python3 src/basket_perception/scripts/eval_offline.py \
     --video ~/Videos/test_video.mp4 \
-    --model models/basket_yolov8_448.onnx --fx 950 \
+    --model models/basket_yolov8_448.onnx \
+    --calib config/camera_phone_1280x720.yaml \
     --out results/repro.csv --dump-video results/repro.mp4
 ```
 

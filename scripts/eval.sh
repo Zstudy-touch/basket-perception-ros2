@@ -2,9 +2,9 @@
 # 离线评估：在视频上跑完整链路，输出逐帧 CSV 与汇总指标。
 #
 # 用法：
-#   ./scripts/eval.sh <视频> [内参yaml] [--fx 950]
+#   ./scripts/eval.sh <视频> config/camera_phone_1280x720.yaml [附加参数...]
 #
-# 不提供内参时必须用 --fx 给出焦距，脚本不会替你猜一个值。
+# 不给内参文件时必须用 --fx 显式给出焦距，脚本不会替你猜一个值。
 set -e
 
 cd "$(dirname "$0")/.."
